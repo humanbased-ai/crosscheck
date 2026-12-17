@@ -47,7 +47,7 @@ vi.mock('ora', () => ({
 vi.mock('../config/loader.js', async importOriginal => ({
   ...await importOriginal<typeof import('../config/loader.js')>(),
   loadConfig: vi.fn(() => h.config),
-  getGithubToken: vi.fn(() => 'test-token'),
+  requireGithubTokenSource: vi.fn(() => ({ token: 'test-token', source: 'env' })),
 }))
 
 vi.mock('../lib/logger.js', async importOriginal => ({
@@ -59,7 +59,7 @@ vi.mock('../lib/logger.js', async importOriginal => ({
 
 vi.mock('../github/client.js', async importOriginal => ({
   ...await importOriginal<typeof import('../github/client.js')>(),
-  createGithubClient: vi.fn(() => ({ rest: { pulls: { get: vi.fn(async () => ({ data: PR })) } } })),
+  createGithubClient: vi.fn(() => ({ rest: { users: { getAuthenticated: async () => ({ data: { login: 'review-account' } }) }, pulls: { get: vi.fn(async () => ({ data: PR })) } } })),
   postReviewComment: vi.fn(async () => 1),
 }))
 
@@ -154,6 +154,13 @@ describe('crosscheck review under quality.mode: smart', () => {
       h.files = ['src/a.ts']
       await runReview('https://github.com/acme/app/pull/7', configPath, 'claude', true)
       expect(readFileSync(configPath, 'utf8')).toBe(original)
+      expect(eventsNamed('execution_plan')).toEqual([expect.objectContaining({
+        repo: 'acme/app', pr: 7, sha: PR.head.sha, config_path: configPath,
+        reviewer_identity: '@review-account', comment: 'planned', push: 'no', new_pr: 'no',
+      })])
+      expect(h.events.findIndex(e => e.event === 'execution_plan')).toBeLessThan(h.events.findIndex(e => e.event === 'review_started'))
+      expect(printed()).toContain('Plan acme/app#7')
+      expect(printed()).not.toContain('test-token')
     } finally {
       chmodSync(configPath, 0o644)
       rmSync(configDir, { recursive: true, force: true })
