@@ -577,6 +577,8 @@ crosscheck status
 
 读取 `~/.crosscheck/logs/`，找出失败模式、审查者表现和改进建议。
 
+总数和失败率按所选时段内开始的审查次数统计。首评和复审分开计数。每次开始只匹配一次完成，未完成的尝试计为失败，重复或找不到对应开始记录的完成事件不计入统计。
+
 ```bash
 crosscheck diagnose
 crosscheck diagnose --since 2026-05-01

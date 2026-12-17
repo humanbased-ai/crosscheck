@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest'
+import { mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
 import { join } from 'path'
 import { fileURLToPath } from 'url'
 import { classifyError, buildDiagnoseReport } from '../commands/diagnose.js'
@@ -221,20 +223,80 @@ describe('buildDiagnoseReport', () => {
     expect(r.period.to).toBe('2026-01-11')
   })
 
-  it('failedReviews is never negative when --since truncates review_started events', () => {
-    // 2026-01-11 file has 3 starts and 1 complete.
-    // Using --since on 2026-01-11 only reads that file — no negative possible here,
-    // but we assert the invariant holds regardless.
-    const r = buildDiagnoseReport('2026-01-11', FIXTURES_DIR)
-    expect(r.summary.failed).toBeGreaterThanOrEqual(0)
-    expect(r.summary.failure_rate).toBeGreaterThanOrEqual(0)
-  })
-
   it('reviewer attribution on errors uses review_started entry', () => {
     // 2026-01-10: PR #1 was started by codex and errored with tsc not found
     const r = buildDiagnoseReport('2026-01-10', FIXTURES_DIR)
     const tscErr = r.errors.find(e => e.pattern === 'command_not_found' && e.command === 'tsc')
     expect(tscErr?.reviewer).toBe('codex')
+  })
+})
+
+describe('diagnose review attempts', () => {
+  const review = { repo: 'acme/api', pr: 1, reviewer: 'codex', level: 'info', step_type: 'review' }
+  const start = { ...review, event: 'review_started' }
+  const done = { ...review, event: 'review_complete', verdict: 'APPROVE' }
+
+  function report(events: unknown[], previousDay: unknown[] = []) {
+    const dir = mkdtempSync(join(tmpdir(), 'ck-diagnose-'))
+    try {
+      function write(day: string, entries: unknown[]) {
+        const lines = entries.map((e, i) => JSON.stringify(e && typeof e === 'object' && !Array.isArray(e)
+          ? { ts: `${day}T00:00:${String(i).padStart(2, '0')}Z`, ...e }
+          : e))
+        writeFileSync(join(dir, day + '.ndjson'), lines.join('\n'))
+      }
+      write('2026-01-10', previousDay)
+      write('2026-01-11', events)
+      return buildDiagnoseReport('2026-01-11', dir)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  it('skips valid JSON that is not a log record, then continues with the next event', () => {
+    const r = report([start, null, 3, [], {}, { event: 'review_started' },
+      { ...start, repo: {} }, { ...done, reviewer: [] }, { event: 'error', level: 'error', message: {} }, done])
+    expect(r.summary).toEqual({ total_reviews: 1, successful: 1, failed: 0, failure_rate: 0 })
+    expect(r.errors).toEqual([])
+    expect(r.repos_seen).toEqual(['acme/api'])
+    expect(r.verdict_distribution.APPROVE).toBe(1)
+  })
+
+  it('includes both runner and legacy spellings of NEEDS WORK in the JSON distribution', () => {
+    const r = report([start, { ...done, verdict: 'NEEDS WORK' }, start, { ...done, verdict: 'NEEDS_WORK' }])
+    expect(r.verdict_distribution).toEqual({ APPROVE: 0, NEEDS_WORK: 2, BLOCK: 0 })
+    expect(r.period).toEqual({ from: '2026-01-11', to: '2026-01-11', log_files: 1 })
+  })
+
+  it('counts a completed review and a timed-out recheck on one PR separately', () => {
+    const r = report([start, done, { ...start, step_type: 'recheck' },
+      { event: 'error', level: 'error', repo: review.repo, pr: 1, message: 'Request timed out' }])
+    expect(r.summary).toEqual({ total_reviews: 2, successful: 1, failed: 1, failure_rate: 0.5 })
+    expect(r.reviewer_performance.codex).toEqual({
+      attempts: 2, successes: 1, failure_rate: 0.5,
+      by_step_type: { review: { attempts: 1, successes: 1 }, recheck: { attempts: 1, successes: 0 } },
+    })
+    expect(r.errors[0]).toMatchObject({ reviewer: 'codex', pattern: 'timeout' })
+  })
+
+  it('does not credit completions started before --since or duplicate completions', () => {
+    const r = report([start, { ...done, pr: 2 }, done, done], [{ ...start, pr: 2 }])
+    expect(r.summary).toEqual({ total_reviews: 1, successful: 1, failed: 0, failure_rate: 0 })
+    expect(r.reviewer_performance.codex).toEqual({ attempts: 1, successes: 1, failure_rate: 0 })
+    expect(r.verdict_distribution.APPROVE).toBe(1)
+  })
+
+  it('does not apply a stale completion to a later retry on the same PR', () => {
+    const r = report([{ ...start, round: 1 }, { ...start, round: 2 }, { ...done, round: 1 }])
+    expect(r.summary).toEqual({ total_reviews: 2, successful: 0, failed: 2, failure_rate: 1 })
+  })
+
+  it('attributes one attempt to the fallback reviewer that completed the step', () => {
+    const r = report([start,
+      { ...review, event: 'vendor_fallback', level: 'warn', failed_vendor: 'codex', fallback_vendor: 'claude' },
+      { ...done, reviewer: 'claude', verdict: null }])
+    expect(r.summary).toEqual({ total_reviews: 1, successful: 1, failed: 0, failure_rate: 0 })
+    expect(r.reviewer_performance).toEqual({ claude: { attempts: 1, successes: 1, failure_rate: 0 } })
   })
 })
 

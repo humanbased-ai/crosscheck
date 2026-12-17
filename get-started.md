@@ -946,6 +946,8 @@ Review and recheck also honor repository practices in `AGENTS.md` and `CLAUDE.md
 
 Reads `~/.crosscheck/logs/` and surfaces failure patterns, reviewer performance, and improvement suggestions.
 
+Totals and failure rates count review attempts started in the selected period. A first review and a recheck count separately. Each start can match one completion. Unfinished attempts count as failed, and duplicate or unmatched completions are ignored.
+
 ```bash
 crosscheck diagnose
 crosscheck diagnose --since 2026-05-01
