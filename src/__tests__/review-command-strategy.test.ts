@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { execFileSync } from 'child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { ConfigSchema } from '../config/schema.js'
@@ -8,6 +8,8 @@ import { runReview } from '../commands/review.js'
 import { runClaudeReview } from '../reviewers/claude.js'
 import { runCodexReview } from '../reviewers/codex.js'
 import { postReviewComment, buildReviewCommentBody } from '../github/client.js'
+import { releaseRemoteLock } from '../github/review-status.js'
+import { releasePRLock } from '../lib/pr-lock.js'
 import { parseAnnotation } from '../lib/annotation.js'
 
 // `crosscheck review` classifies from its clone the way run and watch do. Only
@@ -244,6 +246,28 @@ describe('crosscheck review under quality.mode: fixed', () => {
     expect(eventsNamed('strategy_unresolved')).toHaveLength(0)
     expect(printed()).not.toMatch(/strategy v/)
   })
+})
+
+it('removes the clone and releases both locks before exiting on reviewer failure', async () => {
+  h.files = ['src/a.ts']
+  vi.mocked(runClaudeReview).mockRejectedValueOnce(new Error('review timed out'))
+  const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  // A thrown mock exit runs finally, but a real process.exit never does.
+  // Observe the filesystem at the instant exit is requested.
+  const exit = vi.spyOn(process, 'exit').mockImplementation(code => {
+    expect(existsSync(claudeCall()[0])).toBe(false)
+    expect(releaseRemoteLock).toHaveBeenCalledTimes(1)
+    expect(releaseRemoteLock).toHaveBeenCalledWith(expect.anything(), 'acme', 'app', PR.head.sha, 'failure')
+    expect(releasePRLock).toHaveBeenCalledWith('acme', 'app', 7, PR.head.sha)
+    throw new Error(`process.exit(${code})`)
+  })
+  try {
+    await expect(review()).rejects.toThrow('process.exit(2)')
+    expect(postReviewComment).not.toHaveBeenCalled()
+  } finally {
+    exit.mockRestore()
+    error.mockRestore()
+  }
 })
 
 describe('crosscheck review when the structured review did not run', () => {
