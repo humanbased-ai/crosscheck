@@ -1,0 +1,41 @@
+name: CLI regression tests
+
+on:
+  pull_request:
+    branches: [staging]
+    paths:
+      - .github/workflows/cli-regression.yml
+      - src/cli.ts
+      - src/commands/auth.ts
+      - src/commands/init.ts
+      - src/commands/review.ts
+      - src/__tests__/auth-app-cli.test.ts
+      - src/__tests__/init-review-strategy.test.ts
+      - src/__tests__/review-command-strategy.test.ts
+
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    name: CLI config and cleanup (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: >-
+          npm test -- --no-file-parallelism
+          src/__tests__/auth-app-cli.test.ts
+          src/__tests__/init-review-strategy.test.ts
+          src/__tests__/review-command-strategy.test.ts
