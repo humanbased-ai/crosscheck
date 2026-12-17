@@ -64,20 +64,21 @@ describe('scanUnreviewedPRs', () => {
     expect(mockListOpenPRs).not.toHaveBeenCalled()
   })
 
-  it('includes a PR with no [crosscheck] comment', async () => {
+  it('includes a PR with no review for the current HEAD', async () => {
     const scopes: BacktraceScope[] = [{ owner: 'acme', repo: 'api' }]
     mockListOpenPRs.mockResolvedValue([makePR()])
     mockPrHasCrossCheckComment.mockResolvedValue(false)
 
     const result = await scanUnreviewedPRs(scopes, defaultConfig, 'token')
 
+    expect(mockPrHasCrossCheckComment).toHaveBeenCalledWith('acme', 'api', 1, 'token', 'abc123')
     expect(result.queued).toHaveLength(1)
     expect(result.queued[0].number).toBe(1)
     expect(result.alreadyReviewed).toBe(0)
     expect(result.skippedAuthor).toBe(0)
   })
 
-  it('excludes a PR that already has a [crosscheck] comment', async () => {
+  it('excludes a PR that already has a review for the current HEAD', async () => {
     const scopes: BacktraceScope[] = [{ owner: 'acme', repo: 'api' }]
     mockListOpenPRs.mockResolvedValue([makePR()])
     mockPrHasCrossCheckComment.mockResolvedValue(true)

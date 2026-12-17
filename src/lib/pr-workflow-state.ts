@@ -1,4 +1,4 @@
-import { parseAnnotation, parseAnnotationFields } from './annotation.js'
+import { parseAnnotation, parseAnnotationFields, shaCovers } from './annotation.js'
 import { evaluateWhen, DEFAULT_RECHECK_INSTRUCTIONS, type WorkflowStep } from './workflow.js'
 import type { StepResult } from './workflow.js'
 import { parseVerdict } from './verdict.js'
@@ -81,18 +81,7 @@ export interface NextStepResult {
 
 const VALID_STEP_TYPES = new Set<StepRecordType>(['review', 'recheck', 'fix', 'conflict-resolve'])
 
-// Whether a recorded SHA refers to the same commit as `currentSha`. Annotations carry
-// either the short (7-char) or the full form, so compare by prefix. An absent or empty
-// SHA proves nothing and never matches — a record that cannot say which commit it
-// describes cannot be used to claim that commit is covered.
-//
-// The single implementation of this comparison: `decideReviewOnly`, the scan's approval
-// check, and kickass's current-head review check all route through it, so they cannot
-// drift apart on what "the same commit" means.
-export function shaCovers(recordSha: string | undefined, currentSha: string): boolean {
-  if (!recordSha || !currentSha) return false
-  return recordSha.startsWith(currentSha) || currentSha.startsWith(recordSha)
-}
+export { shaCovers }
 
 // Exported for human-feedback.ts: the single classifier for "is this comment one
 // of crosscheck's own step records" — reused there so a PR reply never gets

@@ -38,6 +38,13 @@ const DEFAULT_SERVICE = 'crosscheck'
 
 const STEP_TYPES = new Set<CrosscheckStepType>(['review', 'recheck', 'fix', 'conflict-resolve'])
 
+// Review annotations carry either a short or a full SHA. All workflow, scan
+// and backtrace decisions use this comparison. A missing SHA proves nothing.
+export function shaCovers(recordSha: string | undefined, currentSha: string): boolean {
+  if (!recordSha || !currentSha) return false
+  return recordSha.startsWith(currentSha) || currentSha.startsWith(recordSha)
+}
+
 export function buildAnnotation(input: CrosscheckAnnotationInput): string {
   const sha = input.sha ? ` sha=${fieldValue(input.sha)}` : ''
   const nextStep = input.next_step ? ` next_step=${fieldValue(input.next_step)}` : ''
