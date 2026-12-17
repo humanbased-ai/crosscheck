@@ -76,7 +76,10 @@ describe('loadRepositoryReviewGuidance', () => {
     const claudeVendor = { effort: 'medium' } as VendorConfig
     const codexVendor = { auth: 'subscription' } as CodexVendorConfig
     execaMock.mockImplementation(async (command) => {
-      if (command === 'codex') return { stdout: 'Looks good', stderr: '' } as never
+      if (command === 'codex') {
+        const message = { type: 'item.completed', item: { type: 'agent_message', text: 'Looks good' } }
+        return { stdout: JSON.stringify(message), stderr: '' }
+      }
       return { stdout: JSON.stringify({ result: 'Looks good' }), stderr: '' } as never
     })
 
@@ -89,10 +92,11 @@ describe('loadRepositoryReviewGuidance', () => {
 
     const skillSession = createSkillActivationSession('review', ['code-review-skill'], loadBundledSkills())
     try {
-      await runCodexReview(
+      const result = await runCodexReview(
         repoDir, 'main', 'Test PR', quality, codexVendor,
         undefined, undefined, undefined, undefined, undefined, skillSession, true,
       )
+      expect(result.review).toContain('Looks good')
     } finally {
       skillSession.close()
     }

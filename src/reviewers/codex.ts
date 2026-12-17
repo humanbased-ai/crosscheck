@@ -22,6 +22,7 @@ import { isTransientVendorError } from '../lib/smart-switch.js'
 // Infer the verdict from the highest severity present and append it so parseVerdict() can
 // extract it. Only called when the output doesn't already contain a VERDICT: token.
 export function inferVerdictFromCodexOutput(text: string): string {
+  if (!text.trim()) throw new Error('Codex returned an empty review. Retry the review before accepting this commit.')
   if (/\[P0\]/i.test(text) || /\[P1\]/i.test(text)) return 'BLOCK'
   if (/\[P2\]/i.test(text) || /\[P3\]/i.test(text)) return 'NEEDS WORK'
   return 'APPROVE'
