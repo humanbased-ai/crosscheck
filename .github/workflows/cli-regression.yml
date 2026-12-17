@@ -5,10 +5,19 @@ on:
     branches: [staging]
     paths:
       - .github/workflows/cli-regression.yml
+      - scripts/verify-installed-cli.mjs
+      - package*.json
+      - crosscheck.config.example.yml
+      - src/ck.ts
       - src/cli.ts
       - src/commands/auth.ts
       - src/commands/init.ts
       - src/commands/review.ts
+      - src/commands/run.ts
+      - src/config/**
+      - src/lib/clone.ts
+      - src/lib/runner.ts
+      - src/lib/workflow.ts
       - src/__tests__/auth-app-cli.test.ts
       - src/__tests__/init-review-strategy.test.ts
       - src/__tests__/review-command-strategy.test.ts
@@ -18,7 +27,7 @@ permissions:
 
 jobs:
   cli:
-    name: CLI config and cleanup (${{ matrix.os }})
+    name: CLI install, review and cleanup (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
@@ -39,3 +48,12 @@ jobs:
           src/__tests__/auth-app-cli.test.ts
           src/__tests__/init-review-strategy.test.ts
           src/__tests__/review-command-strategy.test.ts
+      - name: Build the package with Bash on both platforms
+        shell: bash
+        run: |
+          npx tsc
+          cp -R src/harness dist/harness
+          cp src/config/review-model-tiers.json src/config/review-strategy.json dist/config/
+          chmod +x dist/cli.js dist/ck.js
+      - name: Pack, install and verify the installed ck command
+        run: node scripts/verify-installed-cli.mjs
