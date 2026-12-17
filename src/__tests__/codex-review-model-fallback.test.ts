@@ -33,6 +33,7 @@ afterEach(() => {
 
 describe('runCodexReview model fallback', () => {
   it.each([
+    { type: 'item.completed', item: { type: 'agent_message', phase: 'commentary', text: 'Reading the diff.' } },
     { type: 'turn.completed', usage: { input_tokens: 8, output_tokens: 0 } },
     { type: 'item.completed', item: { type: 'agent_message', text: '  \n ' } },
   ])('rejects a successful $type with no review body', async event => {
@@ -42,6 +43,17 @@ describe('runCodexReview model fallback', () => {
     const { quality, vendors } = ConfigSchema.parse({ quality: { review_memory: false } })
     await expect(runCodexReview(repoDir, 'main', 'Empty response', quality, vendors.codex))
       .rejects.toThrow(/empty review/i)
+  })
+
+  it('discards an earlier agent message when the turn subsequently fails', async () => {
+    const { execa } = await import('execa')
+    const execaMock = vi.mocked(execa) as ReturnType<typeof vi.fn>
+    const progress = { type: 'item.completed', item: { type: 'agent_message', text: 'Reading the diff.' } }
+    const failure = { type: 'turn.failed', error: { message: 'Review interrupted' } }
+    execaMock.mockResolvedValueOnce({ stdout: [JSON.stringify(progress), JSON.stringify(failure)].join('\n'), stderr: '' })
+    const { quality, vendors } = ConfigSchema.parse({ quality: { review_memory: false } })
+    await expect(runCodexReview(repoDir, 'main', 'Interrupted', quality, vendors.codex))
+      .rejects.toThrow(/Review interrupted/i)
   })
 
   it('completes the review on the subscription model when the configured tier model is rejected', async () => {
