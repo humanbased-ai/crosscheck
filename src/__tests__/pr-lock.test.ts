@@ -25,6 +25,13 @@ describe('acquirePRLock', () => {
     expect(acquirePRLock(OWNER, REPO, PR, SHA)).toBe(false)
   })
 
+  it('uses one lock for differently cased references to the same PR', () => {
+    expect(acquirePRLock(OWNER, REPO, PR, SHA)).toBe(true)
+    expect(acquirePRLock(OWNER.toUpperCase(), REPO.toUpperCase(), PR, SHA)).toBe(false)
+    releasePRLock(OWNER, REPO.toUpperCase(), PR, SHA)
+    expect(acquirePRLock(OWNER, REPO, PR, SHA)).toBe(true)
+  })
+
   it('returns false for a different SHA on the same PR', () => {
     acquirePRLock(OWNER, REPO, PR, SHA)
     const newSha = 'ffffffff00000000'

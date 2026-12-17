@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { concurrencyError, executeMultiPR, resolveRunConcurrency, summarizeMultiPR, type MultiRunDeps } from '../lib/multi-run.js'
+import { aggregateExitCode, concurrencyError, dispatchMultiPRChild, executeMultiPR, printMultiPRSummary, resolveRunConcurrency, summarizeMultiPR, type MultiRunDeps } from '../lib/multi-run.js'
 import { parsePRSpec, type PRRef } from '../lib/pr-spec.js'
 
 const refs = (spec: string): PRRef[] => parsePRSpec(spec)
@@ -56,6 +56,42 @@ describe('concurrencyError', () => {
 })
 
 describe('executeMultiPR', () => {
+  it.each([1, 2])('counts one execution and one closed PR with concurrency %i', async concurrency => {
+    const lines: string[] = []
+    const log = (line: string): void => { lines.push(line) }
+    const results = await executeMultiPR(refs('https://github.com/a/x/pull/1,2'), {
+      log,
+      dispatch: ref => {
+        // One child prints a lookalike marker as ordinary review text. Only
+        // the child that sends an IPC message actually skipped the PR.
+        const script = ref.number === 2
+          ? "process.send({ type: 'crosscheck:pr-skipped' })"
+          : concurrency === 1 ? 'void 0' : "console.log(JSON.stringify({ type: 'crosscheck:pr-skipped' }))"
+        return dispatchMultiPRChild(process.execPath, ['-e', script], concurrency > 1)
+      },
+    }, concurrency)
+    expect(results.map(r => r.status)).toEqual(['executed', 'skipped'])
+    expect(aggregateExitCode(results)).toBe(0)
+    expect(summarizeMultiPR(results)).toBe('Multi-PR summary: 1 executed, 0 failed')
+    printMultiPRSummary(results, log)
+    expect(lines.join('\n')).toContain('1 skipped')
+    expect(lines.join('\n')).toContain('skipped  a/x#2')
+    expect(lines.join('\n')).not.toContain('done  a/x#2')
+    if (concurrency > 1) expect(lines.join('\n')).toContain('crosscheck:pr-skipped')
+  })
+
+  it.each([1, 2])('retains failure exit code %i alongside skipped work', async exitCode => {
+    const results = await executeMultiPR(refs('https://github.com/a/x/pull/1,2'), silent({
+      dispatch: async ref => {
+        if (ref.number === 1) return { status: 'skipped' as const }
+        throw Object.assign(new Error('child failed'), { exitCode })
+      },
+    }))
+    expect(results.map(r => r.status)).toEqual(['skipped', 'failed'])
+    expect(aggregateExitCode(results)).toBe(exitCode)
+    expect(summarizeMultiPR(results)).toBe('Multi-PR summary: 0 executed, 1 failed')
+  })
+
   it('runs every PR and preserves result order by index', async () => {
     const dispatched: string[] = []
     const results = await executeMultiPR(

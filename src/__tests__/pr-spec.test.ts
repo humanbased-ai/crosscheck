@@ -64,6 +64,11 @@ describe('parsePRSpec', () => {
     expect(sig(refs)).toEqual(['acme/web#5'])
   })
 
+  it('deduplicates mixed-case ranges, preserving the first spelling of each PR', () => {
+    const refs = parsePRSpec('github.com/Acme/Web/pull/5-6,github.com/acme/web/pull/6,7', { maxPRs: 3 })
+    expect(sig(refs)).toEqual(['Acme/Web#5', 'Acme/Web#6', 'acme/web#7'])
+  })
+
   it('deduplicates overlapping ranges and bare numbers', () => {
     const refs = parsePRSpec('https://github.com/acme/web/pull/5-7,6')
     expect(sig(refs)).toEqual(['acme/web#5', 'acme/web#6', 'acme/web#7'])
@@ -72,6 +77,12 @@ describe('parsePRSpec', () => {
   it('throws when a bare number appears before any URL', () => {
     expect(() => parsePRSpec('245,255')).toThrow(/no repository is known/i)
   })
+
+  it.each(['0', '0-1', '9007199254740993', '9007199254740992-9007199254740993', '7#issuecomment-9007199254740993'])(
+    'rejects invalid IDs before expanding or rounding %s', tail => {
+      expect(() => parsePRSpec('https://github.com/acme/web/pull/' + tail)).toThrow(/positive safe integer/i)
+    },
+  )
 
   it('throws on a descending range', () => {
     expect(() => parsePRSpec('https://github.com/acme/web/pull/10-5')).toThrow(/before start/i)

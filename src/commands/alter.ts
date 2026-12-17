@@ -55,6 +55,12 @@ export function runAlter(repoInput: string, opts: AlterOpts = {}): void {
   }
   const { owner, name } = repo
 
+  const selectingSteps = opts.reviewOnly || opts.steps !== undefined
+  if (opts.show && opts.reset) fail(new Error('--show cannot be combined with --reset'), 1)
+  if ((opts.reset || opts.show) && selectingSteps) {
+    fail(new Error(`${opts.reset ? '--reset' : '--show'} cannot be combined with --steps or --review-only`), 1)
+  }
+
   let steps: RepoWorkflowStep[] | undefined
   if (!opts.reset && !opts.show) {
     try {

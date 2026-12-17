@@ -3,7 +3,6 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import chalk from 'chalk'
 import { isTrustedReviewAuthor } from '../lib/reviewer-identity.js'
-import { execa } from 'execa'
 import { parseDuration } from '../lib/durations.js'
 import ora from 'ora'
 import { createGithubClient, fetchIssueComment } from '../github/client.js'
@@ -22,7 +21,7 @@ import { formatRepoWorkflowSteps, readRepoWorkflowStepTypes, resolveRepoWorkflow
 import { parsePRSpec, type PRRef } from '../lib/pr-spec.js'
 import { closedPRSkip } from '../lib/pr-state.js'
 import { resolveCliInvocation } from '../lib/cli-invocation.js'
-import { executeMultiPR, resolveRunConcurrency, printMultiPRSummary, concurrencyError, aggregateExitCode, type ConcurrencyOpts } from '../lib/multi-run.js'
+import { dispatchMultiPRChild, executeMultiPR, reportMultiPRSkip, resolveRunConcurrency, printMultiPRSummary, concurrencyError, aggregateExitCode, type ConcurrencyOpts } from '../lib/multi-run.js'
 import { formatVerdict, type Verdict } from '../lib/verdict.js'
 import { buildNoVerdictReport, renderNoVerdictReport, selectStandingVerdict, type JudgedRecordShape } from '../lib/no-verdict.js'
 import { clonePRForReview, runGitWithoutHooks, BaseRefUnavailableError } from '../lib/clone.js'
@@ -292,12 +291,12 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
   if (closedSkip) {
     spinner.info(`PR #${number} is ${closedSkip.status} — nothing to do`)
     fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: closedSkip.reason })
-    return
+    return reportMultiPRSkip()
   }
   if (opts.expectedHeadSha !== undefined && prData.head.sha !== opts.expectedHeadSha) {
     spinner.warn(`PR #${number} head changed since selection — skipping stale_signature`)
     fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'stale_signature', expected_sha: opts.expectedHeadSha, actual_sha: prData.head.sha })
-    return
+    return reportMultiPRSkip()
   }
   spinner.succeed(`PR #${number}: ${prData.title}`)
   fileLog({ level: 'info', event: 'pr_received', repo: `${owner}/${repo}`, pr: number, sha: prData.head.sha })
@@ -363,7 +362,7 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
 
   if (!assignedReviewer) {
     console.log(chalk.dim(`  no reviewer assigned for origin "${origin}" — use --reviewer ${VENDOR_ALIAS_HINT} to force`))
-    return
+    return reportMultiPRSkip()
   }
   if (normalizedVendor !== null) {
     console.log(chalk.dim(`  vendor: ${assignedReviewer} (forced for all workflow steps)`))
@@ -455,11 +454,11 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
           // This commit is approved; a push moves HEAD and re-opens the workflow.
           // --steps skips detection entirely, so it forces a pass on the same commit.
           console.log(chalk.dim('  this commit is already approved — nothing to do until new commits land (use --steps review to force another pass)'))
-          return
+          return reportMultiPRSkip()
         }
         // Workflow already complete for this SHA
         console.log(chalk.dim('  workflow already complete for this SHA — nothing to do'))
-        return
+        return reportMultiPRSkip()
       }
       if (opts.trigger === 'kickass') {
         // One step only — watch picks up continuation via issue_comment / synchronize.
@@ -492,7 +491,7 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
       fileLog({ level: 'warn', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'history_unavailable', sha: prData.head.sha, error: message })
       console.log(chalk.yellow(`⚠  could not read PR history (${message}) — skipping rather than risk re-reviewing an approved commit`))
       console.log(chalk.dim('   use --steps review to force a pass without history detection'))
-      return
+      return reportMultiPRSkip()
     }
   }
 
@@ -519,7 +518,8 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
     base: {
       ref: prData.base.ref,
       repo: {
-        full_name: `${owner}/${repo}`,
+        // Both sides of the fork check must use GitHub's canonical casing.
+        full_name: prData.base.repo?.full_name ?? `${owner}/${repo}`,
         // Feeds the review strategy's `risky` class: without these its
         // `or_hotfix_to_default_branch` and `or_labels` (risk:T3) rules cannot
         // fire, leaving two security promotion paths inert.
@@ -537,7 +537,7 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
   if (!acquirePRLock(owner, repo, number, sha)) {
     fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'in_progress_local' })
     console.log(chalk.yellow(`⚠  PR #${number} is already being reviewed by another process on this machine — skipping`))
-    return
+    return reportMultiPRSkip()
   }
 
   // Track which resources have actually been allocated so the SIGINT/SIGTERM
@@ -614,7 +614,7 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
         fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'in_progress_remote' })
         fileLog({ level: 'warn', event: 'lock_busy', repo: `${owner}/${repo}`, pr: number, sha })
         console.log(chalk.yellow(`⚠  PR #${number} is already being reviewed on another machine — skipping`))
-        return
+        return reportMultiPRSkip()
       }
       try {
         // Set the flag BEFORE the await so a signal that interrupts the in-flight
@@ -628,7 +628,7 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
           lockAttemptStarted = false
           fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'lost_remote_claim', sha })
           console.log(chalk.yellow(`⚠  PR #${number} was claimed by another crosscheck instance — skipping`))
-          return
+          return reportMultiPRSkip()
         }
       } catch (err: unknown) {
         releasePRLock(owner, repo, number, sha)
@@ -938,6 +938,7 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
         }
       }
 
+      if (strategySkipped || accumulatedStepOutcomes?.ran.length === 0) await reportMultiPRSkip()
       activeSpinner.stop()
       // Every run that ends without a verdict gets the same report, whatever the
       // steps did. Keying on the steps instead — "nothing ran", as this did
@@ -1098,18 +1099,9 @@ export async function runRunSpec(spec: string, opts: RunSpecOpts = {}): Promise<
 
   const invocation = resolveCliInvocation()
   const capture = concurrency > 1
-  const dispatch = async (ref: PRRef): Promise<string | void> => {
-    const args = [...invocation.args, ...buildRunChildArgs(ref, opts)]
-    if (!capture) {
-      // Sequential: stream child output live for an interactive single-stream feel.
-      await execa(invocation.command, args, { stdio: 'inherit' })
-      return
-    }
-    // Concurrent: capture combined output so executeMultiPR can print it per-PR
-    // without interleaving. On failure, execa attaches captured output as err.all.
-    const result = await execa(invocation.command, args, { stdio: 'pipe', all: true })
-    return result.all ?? ''
-  }
+  const dispatch = (ref: PRRef) => dispatchMultiPRChild(
+    invocation.command, [...invocation.args, ...buildRunChildArgs(ref, opts)], capture,
+  )
 
   const results = await executeMultiPR(refs, { dispatch }, concurrency, staggerMs)
   printMultiPRSummary(results)

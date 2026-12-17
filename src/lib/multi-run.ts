@@ -1,4 +1,5 @@
 import chalk from 'chalk'
+import { execa, sendMessage } from 'execa'
 import { classifyError, type ErrorCategory } from './logger.js'
 import { hintForError } from './remediation.js'
 import type { PRRef } from './pr-spec.js'
@@ -6,19 +7,45 @@ import type { PRRef } from './pr-spec.js'
 // Fans an ad-hoc PR spec out across many PRs. Each PR is executed by an injected
 // `dispatch` (in practice, a `crosscheck run`/`review` subprocess), so per-PR
 // process.exit, locking, and signal handling stay isolated to the child. This
-// module owns only the worker-pool scheduling, output capture, and summary.
+// module owns the worker-pool scheduling, child reporting, and summary.
 
 export interface MultiPRResult {
   ref: PRRef
-  status: 'executed' | 'failed'
+  status: 'executed' | 'skipped' | 'failed'
   reason?: ErrorCategory
   /** Child process exit code, when the dispatch reported one (execa attaches it). */
   exitCode?: number
 }
 
+interface ChildResult {
+  status: 'executed' | 'skipped'
+  output?: string
+}
+
+const SKIPPED = 'crosscheck:pr-skipped'
+
+// Skipping a PR is still a successful single-PR command. Use a separate IPC
+// channel so review text cannot masquerade as a skip, even in a dry run.
+export async function reportMultiPRSkip(): Promise<void> {
+  if (process.connected && process.send) await sendMessage({ type: SKIPPED })
+}
+
+export async function dispatchMultiPRChild(command: string, args: string[], capture: boolean): Promise<ChildResult> {
+  const result = await execa(command, args, {
+    ipc: true,
+    // Preserve live output for sequential runs and group parallel output by PR.
+    stdio: capture ? 'pipe' : 'inherit',
+    all: capture,
+  })
+  const skipped = result.ipcOutput.some(message =>
+    typeof message === 'object' && message !== null && 'type' in message && message.type === SKIPPED,
+  )
+  return { status: skipped ? 'skipped' : 'executed', output: result.all }
+}
+
 export interface MultiRunDeps {
-  /** Run one PR. Returning a string surfaces captured subprocess output; void means it streamed live. */
-  dispatch: (ref: PRRef) => Promise<string | void>
+  /** A string or void still means a successful execution, captured or streamed. */
+  dispatch: (ref: PRRef) => Promise<ChildResult | string | void>
   /** Route status messages through a custom sink (defaults to console.log). */
   log?: (msg: string) => void
 }
@@ -98,10 +125,13 @@ export async function executeMultiPR(
     const startedAt = Date.now()
     log(chalk.cyan(`\n→ run  ${sig}`))
     try {
-      const output = await deps.dispatch(ref)
-      if (typeof output === 'string' && output) printCapturedOutput(sig, output, log)
-      results[index] = { ref, status: 'executed' }
-      log(chalk.green(`✓ done  ${sig}  ${formatElapsed(Date.now() - startedAt)}`))
+      const child = await deps.dispatch(ref)
+      const output = typeof child === 'object' ? child.output : child
+      if (output) printCapturedOutput(sig, output, log)
+      const status = typeof child === 'object' ? child.status : 'executed'
+      results[index] = { ref, status }
+      if (status === 'skipped') log(chalk.dim(`↷ skipped  ${sig}`))
+      else log(chalk.green(`✓ done  ${sig}  ${formatElapsed(Date.now() - startedAt)}`))
     } catch (err: unknown) {
       const msg = messageForClassify(err)
       const category = classifyError(msg)
@@ -157,6 +187,8 @@ export function aggregateExitCode(results: MultiPRResult[]): number {
 
 export function printMultiPRSummary(results: MultiPRResult[], log: (msg: string) => void = console.log): void {
   log(chalk.dim(`\n${summarizeMultiPR(results)}`))
+  const skipped = results.filter(r => r.status === 'skipped').length
+  if (skipped > 0) log(chalk.dim(`  ${skipped} skipped`))
   const seenHints = new Set<string>()
   for (const r of results.filter(r => r.status === 'failed')) {
     const category = r.reason ?? 'unknown'
