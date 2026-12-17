@@ -98,16 +98,21 @@ export function parseAnnotationFields(body: string): ReadonlyMap<string, string>
 // are stored in the returned map under the key '__marker__' so callers can
 // detect them without special-casing the loop.
 export function parseAnnotationFieldsFenced(body: string): ReadonlyMap<string, string> | null {
-  let inFence = false
+  let fence: string | undefined
   let lastMatch: string | null = null
   for (const line of body.split('\n')) {
-    const trimmed = line.trim()
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence
+    // A closing fence uses the opening character at least as many times,
+    // with no info string. Shorter fences can appear inside examples.
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.trimEnd())
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2]) fence = undefined
       continue
     }
-    if (inFence) continue
-    const match = trimmed.match(/^<!--\s*crosscheck:\s*([^>]*)-->/)
+    if (marker) {
+      if (marker[1][0] !== '`' || !marker[2].includes('`')) fence = marker[1]
+      continue
+    }
+    const match = line.match(/^ {0,3}<!--\s*crosscheck:\s*([^>]*)-->/)
     if (match) lastMatch = match[1]
   }
   if (!lastMatch) return null

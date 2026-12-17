@@ -12,7 +12,7 @@ import { classifyError, logError } from '../lib/logger.js'
 import type { ErrorCategory } from '../lib/logger.js'
 import { hintForError } from '../lib/remediation.js'
 import { pickPRs } from '../lib/pr-picker.js'
-import { hasSupersededReview, type ScanPRStatus as PRStatus, type ScanResult } from '../lib/pr-status.js'
+import { hasSupersededReview, isPublishedReview, type ScanPRStatus as PRStatus, type ScanResult } from '../lib/pr-status.js'
 import { handleScanError, loadScanResult } from './scan.js'
 import { shaCovers } from '../lib/pr-workflow-state.js'
 import { PRBoard } from '../lib/board.js'
@@ -701,7 +701,7 @@ function groupPreflight(plan: PreflightItem[]): Array<[string, PreflightItem[]]>
 
 function hasUsableCurrentHeadReview(pr: PRStatus): boolean {
   const annotation = pr.latestAnnotation
-  if (!annotation || annotation.type !== 'review') return false
+  if (!annotation || !isPublishedReview(annotation)) return false
   return shaCovers(annotation.sha, pr.headSha)
 }
 

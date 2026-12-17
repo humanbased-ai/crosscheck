@@ -20,7 +20,7 @@ import { isAuthorAllowed } from './filter.js'
 import { getLogDir, logError } from './logger.js'
 import { parseAnnotationFieldsFenced } from './annotation.js'
 import { readRepoWorkflowStepTypes } from './repo-workflow.js'
-import { shaCovers } from './pr-workflow-state.js'
+import { commentToRecord, shaCovers } from './pr-workflow-state.js'
 import { loadWorkflow } from './workflow.js'
 import { dedupScopes, type Scope } from './scopes.js'
 
@@ -156,6 +156,7 @@ export interface ScanOpenPRStatusesOptions {
 interface TimedAnnotation {
   annotation: CrosscheckAnnotation
   timestamp: string
+  fixBody?: string
 }
 
 const GITHUB_SCAN_CONCURRENCY = 8
@@ -175,13 +176,25 @@ export function parseCrosscheckAnnotation(body: string): CrosscheckAnnotation | 
   }
 }
 
+// The annotation parser defaults a missing type to review for older comments.
+export function isPublishedReview(annotation: CrosscheckAnnotation): boolean {
+  const { origin, reviewer, verdict, type } = annotation
+  return !!(origin && reviewer && verdict && (type === undefined || type === 'review' || type === 'recheck'))
+}
+
 export function derivePRStatus(input: PRStatusInput, options: DeriveStatusOptions): ScanPRStatus {
-  const annotations = latestTimedAnnotations([...input.comments, ...input.reviewComments])
+  const annotations = latestTimedAnnotations(input)
   // Local review_complete and workflow_complete events also describe dry runs
   // and failed posts. Only a published review supplies a verdict or refreshes
   // the review's age. Keep its SHA attached even when a newer notice follows it.
-  const published = annotations.find(({ annotation: a }) =>
-    a.origin && a.reviewer && a.verdict && (a.type === undefined || a.type === 'review' || a.type === 'recheck'))
+  const publishedIndex = annotations.findIndex(({ annotation }) => isPublishedReview(annotation))
+  const published = annotations[publishedIndex]
+  // Another worker may have pushed the fix. Like detect-step, consider only
+  // the last fix card after the verdict, and verify its commit is still HEAD.
+  const card = annotations.find((entry, index) => index < publishedIndex && entry.fixBody)
+  const pushedSha = card?.fixBody
+    ? commentToRecord({ id: 0, body: card.fixBody, created_at: card.timestamp })?.pushedSha
+    : undefined
   const latestFix = latestAppliedFixAfter(input.logEvents, input.headSha, published?.timestamp)
   const lastActiveMs = maxTimestampMs([
     input.prUpdatedAt,
@@ -195,7 +208,8 @@ export function derivePRStatus(input: PRStatusInput, options: DeriveStatusOption
   ]) ?? Date.parse(input.prUpdatedAt)
 
   const ageMs = Math.max(0, options.nowMs - lastActiveMs)
-  const reviewState = computeReviewState(published?.annotation, latestFix, input.headSha)
+  const hasAppliedFix = latestFix !== null || pushedSha === input.headSha
+  const reviewState = computeReviewState(published?.annotation, hasAppliedFix, input.headSha)
   // A conflicted PR takes precedence over wherever it sits in the review ladder — even
   // over an approval, which is why this wraps the call rather than living inside
   // computeReviewState: the PR cannot merge, and the base branch moving fires no webhook,
@@ -261,9 +275,10 @@ export function applyRepoWorkflowOverrideToStatus(
   }
   const repoSteps = readRepoWorkflowStepTypes(status.owner, status.repo)
   if (!repoSteps) return status
-  // A new push after BLOCK or NEEDS_WORK needs evaluation even if the repo
-  // forbids automatic fixes. Resolve that before filtering out write actions.
-  if (status.nextAction === 'fix' && !repoSteps.includes('fix') && hasSupersededReview(status)) {
+  // A new push still needs evaluation in a review-only repo, even when
+  // another worker posted a fix card that would normally prompt a recheck.
+  const needsFollowUp = status.nextAction === 'fix' || status.nextAction === 'recheck'
+  if (needsFollowUp && !repoSteps.includes('fix') && hasSupersededReview(status)) {
     if (repoSteps.includes('recheck') && workflowStepTypes.has('recheck')) {
       return { ...status, reviewState: 'NEEDS_RECHECK', nextAction: 'recheck' }
     }
@@ -425,12 +440,18 @@ function isWorkflowLogEvent(value: unknown): value is PRWorkflowLogEvent {
 // ordering if an older comment is edited after a newer one is posted.
 // Returns all annotations sorted descending by createdAt; bare markers without
 // a verdict are included so callers can skip them when searching for a verdict.
-function latestTimedAnnotations(comments: PRActivityComment[]): TimedAnnotation[] {
-  return comments.flatMap(comment => {
+function latestTimedAnnotations({ comments, reviewComments }: PRStatusInput): TimedAnnotation[] {
+  // GitHub returns each stream oldest first. Reverse each independently so
+  // the stable sort breaks same-second ties by the last comment in that
+  // stream, keeping the issue thread ahead of inline comments on a tie.
+  const collect = (source: PRActivityComment[], issueThread: boolean) => source.flatMap(comment => {
     const annotation = parseCrosscheckAnnotation(comment.body)
     if (!annotation) return []
-    return [{ annotation, timestamp: comment.createdAt }]
-  }).sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+    const fixBody = issueThread && annotation.marker === 'fix_applied' ? comment.body : undefined
+    return [{ annotation, timestamp: comment.createdAt, fixBody }]
+  }).reverse()
+  return [...collect(comments, true), ...collect(reviewComments, false)]
+    .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
 }
 
 function latestAppliedFixAfter(events: PRWorkflowLogEvent[], headSha: string, after: string | undefined): PRWorkflowLogEvent | null {
@@ -451,13 +472,13 @@ function latestAppliedFixAfter(events: PRWorkflowLogEvent[], headSha: string, af
 
 function computeReviewState(
   published: CrosscheckAnnotation | undefined,
-  latestFix: PRWorkflowLogEvent | null,
+  hasAppliedFix: boolean,
   headSha: string,
 ): ReviewState {
   if (!published?.verdict) return 'NEEDS_REVIEW'
   // A current approval is authoritative even when a legacy fix log lacks a SHA.
   if (published.verdict === 'APPROVE' && shaCovers(published.sha, headSha)) return 'APPROVED'
-  if (latestFix) return 'NEEDS_RECHECK'
+  if (hasAppliedFix) return 'NEEDS_RECHECK'
   // Unresolved findings remain visible. The workflow and kickass choose the
   // read-only action for a superseded review before considering a fix.
   return published.verdict === 'APPROVE' ? 'NEEDS_REVIEW' : 'NEEDS_FIX'

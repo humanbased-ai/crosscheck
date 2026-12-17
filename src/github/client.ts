@@ -1409,7 +1409,7 @@ export async function fetchPRCommitPage(
     `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/commits?per_page=100&page=${page}`,
     { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' } },
   )
-  if (!res.ok) return []
+  if (!res.ok) await throwGithubRequestError(res, `list PR commits page ${page} for ${owner}/${repo}#${prNumber}`)
   return await res.json() as RawPRCommit[]
 }
 

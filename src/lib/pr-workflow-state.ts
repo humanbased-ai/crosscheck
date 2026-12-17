@@ -208,67 +208,48 @@ function mergeStepHistory(commentRecords: StepRecord[], commitRecords: StepRecor
     .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
 }
 
-/**
- * Fetch all crosscheck step records from PR comments and crosscheck commit
- * trailers in chronological order.
- * All HTTP calls go through github/client.ts.
- *
- * Fast path (new annotations with next_step):
- *   1. Fetch the last page to find the most recent review/recheck annotation.
- *   2. If it carries next_step, fetch only comments after it (?since=) to check for
- *      trailing fix markers — skipping the entire earlier thread.
- *
- * Full scan fallback (legacy annotations without next_step):
- *   Read all pages from page 1.
- */
+// Step selection and verdict reporting both require complete reads. Human
+// feedback is best-effort and still uses the client's optional result directly.
+async function readHistoryPage(owner: string, repo: string, pr: number, token: string, page = 1) {
+  const result = await fetchPRCommentPage(owner, repo, pr, token, { page })
+  if (!result.ok) throw new Error(`could not read PR comments page ${page} for ${owner}/${repo}#${pr}`)
+  return result
+}
+
+/** Read the history needed for routing, including fix commits without cards.
+ * GitHub lists PR comments oldest first. When a recent review already specifies
+ * the next step, the remainder of that same last page is all we need. */
 export async function fetchStepHistory(
   owner: string,
   repo: string,
   prNumber: number,
   token: string,
 ): Promise<StepRecord[]> {
-  // Fetch the first page to discover total pagination
-  const { comments: firstPage, lastPage } = await fetchPRCommentPage(owner, repo, prNumber, token)
+  const { comments: firstPage, lastPage } = await readHistoryPage(owner, repo, prNumber, token)
   const commitHistory = await fetchCommitHistory(owner, repo, prNumber, token)
-  if (firstPage.length === 0) return mergeStepHistory([], commitHistory)
-
-  // ── Fast path ──────────────────────────────────────────────────────────────
+  let tail: RawPRComment[] | undefined
   if (lastPage !== null && lastPage > 1) {
-    const { comments: tailPage } = await fetchPRCommentPage(owner, repo, prNumber, token, { page: lastPage })
-    const anchor = [...tailPage].reverse().find(c => {
-      const r = commentToRecord(c)
-      return r !== null && (r.type === 'review' || r.type === 'recheck') && r.next_step !== undefined
-    })
-    if (anchor) {
-      const anchorRecord = commentToRecord(anchor)!
-      const { comments: sinceComments } = await fetchPRCommentPage(owner, repo, prNumber, token, { since: anchor.created_at })
-      const seen = new Set<number>([anchorRecord.commentId])
-      const trailing: StepRecord[] = []
-      for (const c of sinceComments) {
-        if (seen.has(c.id)) continue
-        seen.add(c.id)
-        const r = commentToRecord(c)
-        if (r) trailing.push(r)
+    tail = (await readHistoryPage(owner, repo, prNumber, token, lastPage)).comments
+    // A timestamp query can miss a fix posted in the same second as its
+    // review, or include unrelated older comments edited after the review.
+    for (let i = tail.length - 1; i >= 0; i--) {
+      const anchor = commentToRecord(tail[i])
+      if (anchor?.next_step !== undefined && (anchor.type === 'review' || anchor.type === 'recheck')) {
+        const records = tail.slice(i).map(commentToRecord).filter((r): r is StepRecord => r !== null)
+        return mergeStepHistory(records, commitHistory)
       }
-      return mergeStepHistory([anchorRecord, ...trailing], commitHistory)
     }
   }
 
-  // ── Full scan fallback ─────────────────────────────────────────────────────
-  const allComments: RawPRComment[] = [...firstPage]
-  let page = 2
-  while (true) {
-    const { comments } = await fetchPRCommentPage(owner, repo, prNumber, token, { page })
-    if (comments.length === 0) break
+  const allComments = [...firstPage]
+  // A short page ends pagination unless a Link header identified more pages.
+  for (let page = 2; lastPage !== null ? page <= lastPage : allComments.length === (page - 1) * 100; page++) {
+    const comments = page === lastPage && tail
+      ? tail
+      : (await readHistoryPage(owner, repo, prNumber, token, page)).comments
     allComments.push(...comments)
-    if (comments.length < 100) break
-    page++
   }
-  const records: StepRecord[] = []
-  for (const comment of allComments) {
-    const record = commentToRecord(comment)
-    if (record) records.push(record)
-  }
+  const records = allComments.map(commentToRecord).filter((r): r is StepRecord => r !== null)
   return mergeStepHistory(records, commitHistory)
 }
 
@@ -294,14 +275,8 @@ export async function fetchStepHistory(
  * trailer, so the commit pagination `fetchStepHistory` pays for is dead weight
  * here.
  *
- * A page the API refuses throws rather than reading as an empty page. An empty
- * read and a failed read mean opposite things to the caller — "no verdict
- * stands" is a claim about the PR, and this function is the only thing standing
- * behind it — so the report falls back to what step detection already read
- * rather than printing a claim built from an error. `fetchStepHistory` keeps
- * treating a failed page as empty: there a failed read degrades to routing a
- * step, not to asserting something untrue, and changing it is a separate
- * decision with its own blast radius.
+ * If any page fails the caller can fall back to the earlier selection,
+ * without claiming that an unreadable discussion has no standing verdict.
  */
 export async function fetchStandingVerdictRecords(
   owner: string,
@@ -309,15 +284,9 @@ export async function fetchStandingVerdictRecords(
   prNumber: number,
   token: string,
 ): Promise<StepRecord[]> {
-  const first = await fetchPRCommentPage(owner, repo, prNumber, token)
-  if (!first.ok) throw new Error(`could not read PR comments for ${owner}/${repo}#${prNumber}`)
+  const first = await readHistoryPage(owner, repo, prNumber, token)
   for (let page = first.lastPage ?? 1; page >= 1; page--) {
-    let comments = first.comments
-    if (page !== 1) {
-      const nextPage = await fetchPRCommentPage(owner, repo, prNumber, token, { page })
-      if (!nextPage.ok) throw new Error(`could not read PR comments page ${page} for ${owner}/${repo}#${prNumber}`)
-      comments = nextPage.comments
-    }
+    const { comments } = page === 1 ? first : await readHistoryPage(owner, repo, prNumber, token, page)
     // Comments come back oldest-first within a page, so the last match on the
     // newest page carrying one is the newest verdict on the PR.
     const judged = comments

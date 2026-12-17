@@ -365,6 +365,28 @@ describe('runKickassWithDeps', () => {
     expect(results).toEqual([{ pr: selected, status: 'skipped', reason: 'stale_signature' }])
   })
 
+  it.each(['recheck', undefined])('uses a current-head BLOCK for fix with type %s', type => {
+    const [item] = buildPreflightPlan([pr({
+      reviewState: 'NEEDS_FIX', nextAction: 'fix',
+      latestAnnotation: { origin: 'claude', reviewer: 'codex', verdict: 'BLOCK', type, sha: 'abc1234' },
+    })])
+    expect(item.action).toBe('fix')
+    expect(buildKickassRunArgs(item)).not.toContain('--steps')
+  })
+
+  it.each([
+    ['recheck', 'def4567'],
+    [undefined, undefined],
+    ['fix', 'abc1234'],
+  ])('keeps the review fallback for a non-review or mismatched SHA (%s, %s)', (type, sha) => {
+    const [item] = buildPreflightPlan([pr({
+      reviewState: 'NEEDS_FIX', nextAction: 'fix',
+      latestAnnotation: { origin: 'claude', reviewer: 'codex', verdict: 'BLOCK', type, sha },
+    })])
+    expect(item.action).toBe('review')
+    expect(buildKickassRunArgs(item)).toContain('--steps')
+  })
+
   it('downgrades NEEDS_WORK fix to CR when no current-head review comment is usable', () => {
     const selected = pr({
       reviewState: 'NEEDS_FIX',

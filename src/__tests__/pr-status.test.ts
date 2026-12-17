@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { buildFixAppliedCommentBody } from '../lib/comment-bodies.js'
 import {
   buildProgressSummary,
   computeLastActive,
@@ -294,6 +295,54 @@ describe('derivePRStatus', () => {
 
     expect(status.reviewState).toBe('NEEDS_FIX')
     expect(status.nextAction).toBe('fix')
+  })
+
+  it.each([
+    ['APPROVE', 'BLOCK', 'fix'],
+    ['BLOCK', 'APPROVE', 'merge'],
+  ])('uses the last of two same-second verdicts (%s then %s)', (first, last, nextAction) => {
+    const comments = [first, last].map(verdict => comment(
+      `<!-- crosscheck: origin=claude reviewer=codex verdict=${verdict} type=review sha=abc123 -->`,
+      '2026-05-27T11:00:00Z',
+    ))
+    const options = { nowMs: NOW, staleAfterMs: 86_400_000 }
+    for (const source of [{ comments }, { reviewComments: comments }]) {
+      expect(derivePRStatus(input(source), options)).toMatchObject({
+        verdict: last, nextAction, latestAnnotation: { verdict: last },
+      })
+    }
+    // The issue thread keeps precedence when the two sources have no common ordering.
+    expect(derivePRStatus(input({ comments, reviewComments: [comments[0]] }), options).verdict).toBe(last)
+  })
+
+  describe('remote fix cards without local logs', () => {
+    const headSha = 'b'.repeat(40)
+    const timestamp = '2026-05-27T11:00:00Z'
+    const review = comment('<!-- crosscheck: origin=claude reviewer=codex verdict=BLOCK type=review sha=aaaaaaa -->', timestamp)
+    const fix = comment(buildFixAppliedCommentBody({ owner: 'acme', repo: 'web', sha: headSha, appliedCount: 1 }), timestamp)
+    const options = { nowMs: NOW, staleAfterMs: 86_400_000 }
+
+    it('rechecks the commit linked by a fix posted after the review, even in the same second', () => {
+      const status = derivePRStatus(input({ headSha, comments: [review, fix] }), options)
+      expect(status).toMatchObject({
+        reviewState: 'NEEDS_RECHECK', nextAction: 'recheck', verdict: 'BLOCK', latestAnnotation: { sha: 'aaaaaaa' },
+      })
+    })
+
+    it('does not re-open a completed recheck or recheck a fix replaced by a push', () => {
+      const recheck = comment('<!-- crosscheck: origin=claude reviewer=codex verdict=BLOCK type=recheck sha=bbbbbbb -->', timestamp)
+      expect(derivePRStatus(input({ headSha, comments: [review, fix, recheck] }), options))
+        .toMatchObject({ nextAction: 'fix', latestAnnotation: { type: 'recheck' } })
+      expect(derivePRStatus(input({ headSha: 'c'.repeat(40), comments: [review, fix] }), options).nextAction).toBe('fix')
+      expect(derivePRStatus(input({ headSha, comments: [fix] }), options).nextAction).toBe('review')
+    })
+
+    it('checks only the newest fix card in the issue thread', () => {
+      const newerFix = comment(fix.body.replace(headSha, 'c'.repeat(40)), timestamp)
+      expect(derivePRStatus(input({ headSha, comments: [review, fix, newerFix] }), options).nextAction).toBe('fix')
+      const inline = comment(fix.body, '2026-05-27T11:00:01Z')
+      expect(derivePRStatus(input({ headSha, comments: [review], reviewComments: [inline] }), options).nextAction).toBe('fix')
+    })
   })
 
   // Fix log events carry no SHA, so one that no longer describes HEAD — force-pushed
