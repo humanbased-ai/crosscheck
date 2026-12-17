@@ -72,7 +72,7 @@ function registerSignalCleanup() {
 }
 
 function lockPath(owner: string, repo: string, pr: number): string {
-  return join(LOCK_DIR, `${owner}-${repo}-${pr}.lock`)
+  return join(LOCK_DIR, `${owner}-${repo}-${pr}.lock`.toLowerCase())
 }
 
 function readRecord(path: string): LockRecord | null {

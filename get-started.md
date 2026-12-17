@@ -602,6 +602,8 @@ Onboard never touches per-repo workflow overrides written by `crosscheck alter` 
 
 ### `crosscheck alter`
 
+Use `--show` or `--reset` on its own. Combining either with the other or with a step selection fails without changing the override.
+
 Sets the workflow depth for one repo without changing the global default. Writes a standalone file at `~/.crosscheck/workflows/<owner>__<repo>.yml` that narrows the global `~/.crosscheck/workflow.yml` for that repo only. Use it when one watcher should run different depths for different repos. `alter-workflow` is an alias.
 
 ```bash
@@ -750,7 +752,7 @@ The `run`, `review`, `recheck`, `fix`, and `resolve` commands accept a single PR
 .../owner/repo/pull/245-247,250,https://github.com/other/repo/pull/3
 ```
 
-Rules: the first token must be a full URL (a bare number with no preceding repo is an error), duplicate PRs are de-duplicated, and a spec may expand to at most 100 PRs. Multiple PRs run concurrently by default — control parallelism with `--concurrent <n>` / `--sequential` / `--stagger <ms>`.
+Start with a full PR URL. Use positive, safe integers for PR and comment IDs. Each spec accepts up to 100 unique PRs. Repository names are case-insensitive. The summary lists skipped PRs separately from executed and failed PRs. Multiple PRs run concurrently by default — control parallelism with `--concurrent <n>` / `--sequential` / `--stagger <ms>`.
 
 ---
 

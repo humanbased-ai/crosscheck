@@ -1,0 +1,46 @@
+name: Batch CLI tests
+
+on:
+  pull_request:
+    branches: [staging]
+    paths:
+      - .github/workflows/batch-cli.yml
+      - src/commands/alter.ts
+      - src/commands/review.ts
+      - src/commands/run.ts
+      - src/lib/multi-run.ts
+      - src/lib/pr-lock.ts
+      - src/lib/pr-spec.ts
+      - src/lib/repo-workflow.ts
+      - src/__tests__/alter.test.ts
+      - src/__tests__/multi-run.test.ts
+      - src/__tests__/pr-lock.test.ts
+      - src/__tests__/pr-spec.test.ts
+
+permissions:
+  contents: read
+
+jobs:
+  batch:
+    name: Batch dispatch, locks and overrides (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: >-
+          npm test -- --no-file-parallelism
+          src/__tests__/alter.test.ts
+          src/__tests__/multi-run.test.ts
+          src/__tests__/pr-lock.test.ts
+          src/__tests__/pr-spec.test.ts

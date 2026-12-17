@@ -33,6 +33,20 @@ describe('runAlter (file-based per-repo overrides)', () => {
     expect(readRepoWorkflowStepTypes('humanbased-ai', 'web', dir)).toBeUndefined()
   })
 
+  it.each([
+    { show: true, reset: true },
+    { show: true, steps: 'review,fix' },
+    { reset: true, reviewOnly: true },
+    { reset: true, steps: '' },
+    { show: true, reviewOnly: true },
+  ])('rejects conflicting options %j without touching the override', opts => {
+    runAlter('acme/quota', { reviewOnly: true, workflowsDir: dir })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit ${code}`) })
+    expect(() => runAlter('acme/quota', { ...opts, workflowsDir: dir })).toThrow('exit 1')
+    expect(readRepoWorkflowStepTypes('acme', 'quota', dir)).toEqual(['review'])
+  })
+
   it('--show never writes anything', () => {
     runAlter('humanbased-ai/xny-monorepo', { show: true, workflowsDir: dir })
     expect(readRepoWorkflowStepTypes('humanbased-ai', 'xny-monorepo', dir)).toBeUndefined()

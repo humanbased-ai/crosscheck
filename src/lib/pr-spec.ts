@@ -46,12 +46,20 @@ const COMMENT_ANCHOR_RE = /#issuecomment-(\d+)\b/i
 // Bare numeric token: a single number or an inclusive range.
 const NUM_TOKEN_RE = /^\d+(?:-\d+)?$/
 
+function parseId(input: string, kind: 'PR' | 'comment'): number {
+  const id = Number(input)
+  if (!Number.isSafeInteger(id) || id < 1) {
+    throw new Error(`Invalid ${kind} number "${input}": expected a positive safe integer.`)
+  }
+  return id
+}
+
 function expandNumspec(numspec: string, maxPRs: number): number[] {
   const range = numspec.match(/^(\d+)-(\d+)$/)
-  if (!range) return [parseInt(numspec, 10)]
+  if (!range) return [parseId(numspec, 'PR')]
 
-  const start = parseInt(range[1], 10)
-  const end = parseInt(range[2], 10)
+  const start = parseId(range[1], 'PR')
+  const end = parseId(range[2], 'PR')
   if (end < start) {
     throw new Error(`Invalid PR range "${numspec}": end (${end}) is before start (${start}).`)
   }
@@ -79,7 +87,7 @@ export function parsePRSpec(spec: string, options: ParsePRSpecOptions = {}): PRR
     let repo: string
     let numspec: string
     const anchorMatch = token.match(COMMENT_ANCHOR_RE)
-    const commentId = anchorMatch ? parseInt(anchorMatch[1], 10) : undefined
+    const commentId = anchorMatch ? parseId(anchorMatch[1], 'comment') : undefined
 
     const urlMatch = token.match(URL_TOKEN_RE)
     if (urlMatch) {
@@ -99,7 +107,7 @@ export function parsePRSpec(spec: string, options: ParsePRSpecOptions = {}): PRR
     }
 
     for (const number of expandNumspec(numspec, maxPRs)) {
-      const key = `${owner}/${repo}#${number}`
+      const key = `${owner}/${repo}#${number}`.toLowerCase()
       if (seen.has(key)) continue
       seen.add(key)
       // A range expands to several PRs but the anchor names one comment, which can

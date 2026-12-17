@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import chalk from 'chalk'
-import { execa } from 'execa'
 import ora from 'ora'
 import { createGithubClient, postReviewComment } from '../github/client.js'
 import { detectOriginFull, assignReviewer, type PROrigin } from '../github/detector.js'
@@ -23,7 +22,7 @@ import { prepareReviewPlan, finishReviewOrFallback, savePublishedReview, assertR
 import { parsePRSpec, type PRRef } from '../lib/pr-spec.js'
 import { closedPRSkip } from '../lib/pr-state.js'
 import { resolveCliInvocation } from '../lib/cli-invocation.js'
-import { executeMultiPR, resolveRunConcurrency, printMultiPRSummary, concurrencyError, aggregateExitCode, type ConcurrencyOpts } from '../lib/multi-run.js'
+import { dispatchMultiPRChild, executeMultiPR, reportMultiPRSkip, resolveRunConcurrency, printMultiPRSummary, concurrencyError, aggregateExitCode, type ConcurrencyOpts } from '../lib/multi-run.js'
 import { acquirePRLock, releasePRLock } from '../lib/pr-lock.js'
 import { checkRemoteLock, claimRemoteLock, releaseRemoteLock, startRemoteLockHeartbeat } from '../github/review-status.js'
 import { fetchStepHistoryWithRetry, identifyNextWorkflowStep } from '../lib/pr-workflow-state.js'
@@ -86,7 +85,7 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
   if (closedSkip) {
     spinner.info(`PR #${number} is ${closedSkip.status} — nothing to do`)
     fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: closedSkip.reason })
-    return
+    return reportMultiPRSkip()
   }
   spinner.succeed(`PR #${number}: ${pr.title}`)
   fileLog({ level: 'info', event: 'pr_received', repo: `${owner}/${repo}`, pr: number, sha: pr.head.sha })
@@ -106,7 +105,7 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
       if (next.stopReason === 'approved') {
         fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'approved', sha: pr.head.sha })
         console.log(chalk.dim('  this commit is already approved — nothing to do until new commits land (use --force to review it anyway)'))
-        return
+        return reportMultiPRSkip()
       }
     } catch (err: unknown) {
       // Unlike run/watch this command reviews and nothing more: it cannot resume a
@@ -145,7 +144,7 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
     reviewer = await assignReviewer(origin, config)
     if (!reviewer) {
       console.log(chalk.dim(`  PR origin: ${origin} (via ${method}) — no reviewer assigned (use --reviewer ${VENDOR_ALIAS_HINT} to force)`))
-      return
+      return reportMultiPRSkip()
     }
     console.log(chalk.dim(`  PR origin: ${origin} (via ${method}) → assigned reviewer: ${reviewer}`))
   }
@@ -173,7 +172,7 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
   if (!acquirePRLock(owner, repo, number, pr.head.sha)) {
     fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'in_progress_local', sha: pr.head.sha })
     console.log(chalk.yellow(`⚠  PR #${number} is already being worked on by another crosscheck process — skipping`))
-    return
+    return reportMultiPRSkip()
   }
   let lockHeld = true
   // A holder rather than a bare `let`: releaseLocks closes over it, so it has to be
@@ -194,14 +193,14 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
       releasePRLock(owner, repo, number, pr.head.sha)
       fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'in_progress_remote', sha: pr.head.sha })
       console.log(chalk.yellow(`⚠  PR #${number} is already being reviewed on another machine — skipping`))
-      return
+      return reportMultiPRSkip()
     }
     if (!await claimRemoteLock(octokit, owner, repo, pr.head.sha)) {
       lockHeld = false
       releasePRLock(owner, repo, number, pr.head.sha)
       fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'lost_remote_claim', sha: pr.head.sha })
       console.log(chalk.yellow(`⚠  PR #${number} was claimed by another crosscheck instance — skipping`))
-      return
+      return reportMultiPRSkip()
     }
   } catch (err: unknown) {
     lockHeld = false
@@ -498,15 +497,9 @@ export async function runReviewSpec(spec: string, opts: ReviewSpecOpts = {}): Pr
 
   const invocation = resolveCliInvocation()
   const capture = concurrency > 1
-  const dispatch = async (ref: PRRef): Promise<string | void> => {
-    const args = [...invocation.args, ...buildReviewChildArgs(ref, opts)]
-    if (!capture) {
-      await execa(invocation.command, args, { stdio: 'inherit' })
-      return
-    }
-    const result = await execa(invocation.command, args, { stdio: 'pipe', all: true })
-    return result.all ?? ''
-  }
+  const dispatch = (ref: PRRef) => dispatchMultiPRChild(
+    invocation.command, [...invocation.args, ...buildReviewChildArgs(ref, opts)], capture,
+  )
 
   const results = await executeMultiPR(refs, { dispatch }, concurrency, staggerMs)
   printMultiPRSummary(results)
