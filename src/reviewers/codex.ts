@@ -9,14 +9,13 @@ import { DEFAULT_REVIEW_INSTRUCTIONS } from '../lib/workflow.js'
 import { selectReviewModel, reviewModelExcluded } from '../lib/review-selection.js'
 import { codexTurnFailureMessage, withCodexModelFallback } from '../lib/codex-model-fallback.js'
 import type { ReviewResult } from './claude.js'
-import { withTimeoutRetry } from '../lib/with-timeout-retry.js'
+import { ReviewBudget, withTimeoutRetry } from '../lib/with-timeout-retry.js'
 import { vendorFailureSummary } from '../lib/vendor-error-summary.js'
 import { tierTimeoutMs } from './tier-timeouts.js'
 import { codexSkillBrokerArgs, codexSkillsReachable, renderSkillBrokerInstructions, type SkillActivationSession } from '../skills/broker.js'
 import { buildCodexEnv } from './codex-env.js'
 import { CompromisedCloneError, withCredentialFreeOrigin } from '../lib/clone.js'
 import { loadRepositoryReviewGuidance } from '../lib/repository-guidance.js'
-import { isTransientVendorError } from '../lib/smart-switch.js'
 
 // Codex review command outputs [P0]/[P1]/[P2]/[P3] priority markers but never a VERDICT line.
 // Infer the verdict from the highest severity present and append it so parseVerdict() can
@@ -140,10 +139,6 @@ function parseCodexFinalMessage(output: string): string | undefined {
   return messages.at(-1)
 }
 
-function isRetryableCodexError(message: string): boolean {
-  return isTransientVendorError(message)
-}
-
 function isCodexExecutableMissing(code: string | undefined): boolean {
   if (code !== 'ENOENT') return false
   const pathEnv = process.env.PATH
@@ -155,9 +150,6 @@ function isCodexExecutableMissing(code: string | undefined): boolean {
     try { accessSync(join(dir || '.', `codex${suffix}`), fsConstants.X_OK); return true } catch { return false }
   }))
 }
-
-const MAX_CODEX_RETRIES = 2
-const CODEX_RETRY_DELAY_MS = 5000
 
 // Scans stderr bottom-up for the first fatal/error line, skipping Codex header boilerplate.
 function extractErrorSummary(stderr: string): string | undefined {
@@ -186,7 +178,7 @@ async function reviewWithCodexModel(
   stepInstructions?: string,
   onLog?: (msg: string) => void,
   timeoutMs?: number,
-  // Fires once after the first attempt times out, before the delayed retry.
+  // Reports retries without requiring routine subprocess logs.
   // Split from onLog so callers (e.g. runner) can stay silent on routine
   // `running: ...` chatter while still surfacing the retry signal live.
   onRetry?: (msg: string) => void,
@@ -197,11 +189,8 @@ async function reviewWithCodexModel(
   // skills.codex_full_access. Codex reaches the broker only with the sandbox off,
   // so this is what decides whether skills are offered to codex at all.
   codexFullAccess = false,
+  budget = new ReviewBudget(timeoutMs ?? tierTimeoutMs(quality.tier)),
 ): Promise<ReviewResult> {
-  const tierTimeout = tierTimeoutMs(quality.tier)
-  // timeoutMs: 0 → no cap (crazy/halfcrazy); undefined → tier-based default; positive → user-specified
-  const resolvedTimeout = timeoutMs === undefined ? tierTimeout : timeoutMs === 0 ? undefined : timeoutMs
-
   // `codex exec`, not `codex review`: the review subcommand starts no MCP
   // servers at all — not the ones passed with -c, not the ones in
   // ~/.codex/config.toml — so the skill broker was unreachable and the prompt's
@@ -228,9 +217,7 @@ async function reviewWithCodexModel(
     repositoryGuidance: loadRepositoryReviewGuidance(repoDir, baseBranch),
   })
 
-  // Retry loop for transient Codex API errors (socket disconnects, rate limits)
-  let lastErr: unknown = undefined
-  for (let attempt = 1; attempt <= MAX_CODEX_RETRIES; attempt++) {
+  const run = async (): Promise<ReviewResult> => {
     try {
       const modelArgs = model !== 'default' ? ['-c', `model="${model}"`] : []
       const skillArgs = codexSkillBrokerArgs(skillSession, codexFullAccess)
@@ -246,7 +233,7 @@ async function reviewWithCodexModel(
 
       try {
         const { result, retried } = await withCredentialFreeOrigin(repoDir, () => withTimeoutRetry(
-          resolvedTimeout,
+          budget,
           (t) => execa(
             'codex',
             // Prompt on stdin (`-`), not argv: it carries repository guidance and
@@ -275,8 +262,11 @@ async function reviewWithCodexModel(
             },
           ),
           {
-            onRetry: (effectiveMs, delayMs) =>
-              (onRetry ?? onLog)?.(`  ⏱ codex timed out at ${effectiveMs / 1000}s — waiting ${delayMs / 1000}s and retrying once`),
+            onRetry: (elapsedMs, delayMs) => {
+              // A timed-out process may already have written a partial verdict.
+              rmSync(lastMessagePath, { force: true })
+              ;(onRetry ?? onLog)?.(`  ⏱ codex timed out after ${elapsedMs / 1000}s — retrying in ${delayMs / 1000}s (${budget.describe()})`)
+            },
           },
         ))
 
@@ -298,55 +288,41 @@ async function reviewWithCodexModel(
       }
     } catch (err: unknown) {
       if (err instanceof CompromisedCloneError) throw err
-      const execa = err as { stdout?: string; stderr?: string; message?: string; code?: string; exitCode?: number; timedOut?: boolean; effectiveTimeoutMs?: number; retryDelayMs?: number }
+      const execa = err as { stdout?: string; stderr?: string; message?: string; code?: string; exitCode?: number; timedOut?: boolean; retryDelayMs?: number }
       const rawStderr = execa.stderr ?? ''
       const turnFailure = codexTurnFailureMessage(execa.stdout)
-      const fullMessage = turnFailure || rawStderr || execa.message || ''
-
-      // Check if this is a retryable error
-      if (isRetryableCodexError(fullMessage) && attempt < MAX_CODEX_RETRIES) {
-        const delay = CODEX_RETRY_DELAY_MS * attempt // 5s, 10s
-        onLog?.(`  codex: transient error (${fullMessage.slice(0, 80)}), retrying in ${delay / 1000}s (attempt ${attempt}/${MAX_CODEX_RETRIES})...`)
-        await new Promise<void>(resolve => setTimeout(resolve, delay))
-        lastErr = err
-        continue
-      }
-
-      // Non-retryable error or final attempt — format and throw
-      const effectiveMs = execa.effectiveTimeoutMs ?? resolvedTimeout
-      const retryNote = execa.retryDelayMs !== undefined ? ' (retried once)' : ''
       const summary = execa.timedOut
-        ? `timed out after ${effectiveMs !== undefined ? effectiveMs / 1000 : '?'}s${retryNote} — PR diff may be too large (tier: ${quality.tier})`
+        ? budget.timeoutSummary()
         : vendorFailureSummary({ ...execa, message: execa.message, stderr: turnFailure || rawStderr, stdout: turnFailure ? undefined : execa.stdout }, extractErrorSummary)
+      if (!execa.timedOut && await budget.retryTransient('codex', summary, onRetry ?? onLog)) return run()
       const thrown = Object.assign(new Error(`codex: ${summary}`), {
         exitCode: execa.exitCode,
         code: execa.code,
         vendorExecutableMissing: isCodexExecutableMissing(execa.code),
         timedOut: execa.timedOut,
         stderr: rawStderr,
-        codexJsonl: execa.stdout,
-        effectiveTimeoutMs: effectiveMs,
+        codexJsonl: execa.timedOut ? undefined : execa.stdout,
+        effectiveTimeoutMs: budget.timeoutMs,
         retryDelayMs: execa.retryDelayMs,
       })
       throw thrown
     }
   }
-
-  // Should not reach here, but handle the case where all retries were consumed
-  if (lastErr) throw lastErr
-  throw new Error('codex: unexpected retry loop exit')
+  return run()
 }
 
 type CodexReviewArgs = Parameters<typeof reviewWithCodexModel> extends [string, ...infer Rest] ? Rest : never
 
 export function runCodexReview(...args: CodexReviewArgs): Promise<ReviewResult> {
-  const [, , , quality, vendor, , onLog, , onRetry] = args
+  const [, , , quality, vendor, , onLog, timeoutMs, onRetry] = args
+  const budget = ReviewBudget.forReviewer(timeoutMs ?? tierTimeoutMs(quality.tier), args[12])
+  args[12] = budget
   const selected = selectReviewModel('codex', quality, vendor)
   return withCodexModelFallback(
     selected.model,
     'review',
     model => reviewWithCodexModel(model, ...args),
-    onRetry ?? onLog,
+    msg => (onRetry ?? onLog)?.(`${msg} (${budget.describe()})`),
     quality.review_models?.codex?.filter(entry => !reviewModelExcluded(entry.id) && !reviewModelExcluded(entry.family ?? '')).map(entry => entry.id) ?? ['gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna'],
   )
 }

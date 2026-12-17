@@ -39,7 +39,8 @@ import { buildAttributionFooter, buildFixAppliedCommentBody, buildFixFailedComme
 import { linearWritePossible, loadWorkflow, loadHarnessSection, evaluateWhen, DEFAULT_REVIEW_INSTRUCTIONS, type StepResult, type WorkflowStep } from '../lib/workflow.js'
 import { prepareReviewPlan, finishReviewOrFallback, savePublishedReview, assertReviewFresh } from '../lib/review-memory.js'
 import type { PRPhase } from '../lib/board.js'
-import { isSubscriptionLimitError, isTransientVendorError, isVendorFailoverError } from '../lib/smart-switch.js'
+import { isSubscriptionLimitError, isVendorFailoverError } from '../lib/smart-switch.js'
+import { ReviewBudget } from './with-timeout-retry.js'
 import { tierTimeoutMs } from '../reviewers/tier-timeouts.js'
 import { loadSkillCatalog } from '../skills/catalog.js'
 import { createSkillActivationSession, type SkillActivationSession } from '../skills/broker.js'
@@ -49,7 +50,6 @@ import { CompromisedCloneError, gitCredentialEnv, runGitWithoutHooks, changedFil
 
 const MAX_CROSSCHECK_COMMITS = 5
 const FIX_RETRY_DELAY_MS = 2 * 60 * 1000
-const REVIEW_RETRY_DELAY_MS = 2 * 60 * 1000
 
 // Per-vendor configured timeout (seconds) → execa milliseconds, or undefined when
 // unset so the reviewer falls back to its built-in default. A per-run override
@@ -65,16 +65,6 @@ export function isRetryableFixError(err: unknown): boolean {
   if (err instanceof CompromisedCloneError) return false
   const msg = err instanceof Error ? err.message : String(err)
   return !/auth failure|not logged in|claude auth/i.test(msg) && !isSubscriptionLimitError(err)
-}
-
-// Transient model API errors (rate-limit, provider 5xx, overloaded, transport
-// failures) are safe to retry
-// with a delay. Auth, budget, and subscription-limit errors are operator/capacity
-// issues that don't self-heal and should surface immediately.
-function isTransientApiError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err)
-  if (/quota|credit|plan.?limit/i.test(msg)) return false
-  return isTransientVendorError(err)
 }
 
 // When a PR has already been reviewed, subsequent webhook runs treat every
@@ -1490,72 +1480,53 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         instructions: step.instructions ?? DEFAULT_REVIEW_INSTRUCTIONS, policy: JSON.stringify(config.quality),
       }) : undefined
       if (memoryPlan) fileLog({ level: 'info', event: 'review_memory_plan', repo: `${owner}/${repoName}`, pr: prNumber, reviewer, ...stepIdentity, mode: memoryPlan.mode, reason: memoryPlan.reason })
+      // A fallback shares the original deadline. Vendor adapters own retry
+      // classification so a failed retry cannot trigger a second retry loop here.
+      const budget = new ReviewBudget(ctx.overrideTimeoutMs
+        ?? vendorTimeoutMs(config.vendors[reviewer].timeout_sec)
+        ?? tierTimeoutMs(quality.tier))
+      log(chalk.dim(`  ${effectiveType} · ${reviewer} · ${budget.describe()}`))
       const runReviewWithVendor = async (candidate: Vendor): Promise<void> => {
         if (candidate === 'codex') {
-          ;({ review: rawReview, tokensUsed, model, effort, retried } = await runCodexReview(tmpDir, pr.base.ref, pr.title, quality, codexVendor, memoryPlan?.instructions ?? step.instructions, undefined, ctx.overrideTimeoutMs ?? vendorTimeoutMs(config.vendors.codex.timeout_sec), log, reviewContext, skillSession, config.skills.codex_full_access))
+          ;({ review: rawReview, tokensUsed, model, effort, retried } = await runCodexReview(tmpDir, pr.base.ref, pr.title, quality, codexVendor, memoryPlan?.instructions ?? step.instructions, undefined, ctx.overrideTimeoutMs ?? vendorTimeoutMs(config.vendors.codex.timeout_sec), log, reviewContext, skillSession, config.skills.codex_full_access, budget))
           inputTokens = undefined
           outputTokens = undefined
         } else if (candidate === 'opencode') {
-          ;({ review: rawReview, tokensUsed, model, effort, retried } = await runOpenCodeReview(tmpDir, pr.base.ref, pr.title, quality, opencodeVendor, memoryPlan?.instructions ?? step.instructions, undefined, ctx.overrideTimeoutMs ?? vendorTimeoutMs(config.vendors.opencode.timeout_sec), log, reviewContext, skillSession))
+          ;({ review: rawReview, tokensUsed, model, effort, retried } = await runOpenCodeReview(tmpDir, pr.base.ref, pr.title, quality, opencodeVendor, memoryPlan?.instructions ?? step.instructions, undefined, ctx.overrideTimeoutMs ?? vendorTimeoutMs(config.vendors.opencode.timeout_sec), log, reviewContext, skillSession, budget))
           inputTokens = undefined
           outputTokens = undefined
         } else {
-          ;({ review: rawReview, tokensUsed, inputTokens, outputTokens, model, effort, retried } = await runClaudeReview(tmpDir, pr.base.ref, pr.title, quality, claudeVendor, config.budget.per_review_usd, memoryPlan?.instructions ?? step.instructions, undefined, ctx.overrideTimeoutMs ?? vendorTimeoutMs(config.vendors.claude.timeout_sec), !!ctx.roundMode, log, reviewContext, skillSession))
+          ;({ review: rawReview, tokensUsed, inputTokens, outputTokens, model, effort, retried } = await runClaudeReview(tmpDir, pr.base.ref, pr.title, quality, claudeVendor, config.budget.per_review_usd, memoryPlan?.instructions ?? step.instructions, undefined, ctx.overrideTimeoutMs ?? vendorTimeoutMs(config.vendors.claude.timeout_sec), !!ctx.roundMode, log, reviewContext, skillSession, budget))
         }
       }
 
       try {
         await runReviewWithVendor(reviewer)
       } catch (err: unknown) {
-        const isReconnect = err instanceof Error && /reconnect/i.test(err.message)
-        if (isReconnect) {
-          fileLog({ level: 'warn', event: 'review_reconnect_retry', repo: `${owner}/${repoName}`, pr: prNumber, reviewer, ...stepIdentity })
-          log(chalk.yellow(`⚠  codex connection dropped — retrying in 30s...`))
-          await new Promise<void>(r => setTimeout(r, 30_000))
-          await runReviewWithVendor(reviewer)
-        } else {
-          let fallbackErr: unknown = err
-          if (isTransientApiError(err)) {
-            fileLog({ level: 'warn', event: 'review_transient_retry', repo: `${owner}/${repoName}`, pr: prNumber, reviewer, ...stepIdentity })
-            log(chalk.yellow(`⚠  transient API error — retrying ${effectiveType} step in 2 min...`))
-            onPhaseChange('retry in 2 min...', { phase: startPhase })
-            await new Promise<void>(resolve => setTimeout(resolve, REVIEW_RETRY_DELAY_MS))
-            onPhaseChange(`${reviewer} ${isRecheck ? 'rechecking' : 'reviewing'} (retry)...`, { phase: startPhase })
-            try {
-              await runReviewWithVendor(reviewer)
-              fallbackErr = null
-            } catch (retryErr: unknown) {
-              fallbackErr = retryErr
-            }
-          }
+        if (!isVendorFailoverError(err) || !budget.canWait(0)) throw err
 
-          if (fallbackErr !== null) {
-            if (!isVendorFailoverError(fallbackErr)) throw fallbackErr
+        const failedVendor = reviewer
+        const fallbackVendor = resolveLimitFallbackVendor(failedVendor, effectiveType, config)
+        const reason = err instanceof Error ? err.message : String(err)
+        notifyVendorFailure(ctx, failedVendor, fallbackVendor, reason, step.name)
 
-            const failedVendor = reviewer
-            const fallbackVendor = resolveLimitFallbackVendor(failedVendor, effectiveType, config)
-            const reason = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
-            notifyVendorFailure(ctx, failedVendor, fallbackVendor, reason, step.name)
+        if (!fallbackVendor) throw err
 
-            if (!fallbackVendor) throw fallbackErr
-
-            fileLog({
-              level: 'warn',
-              event: 'vendor_fallback',
-              repo: `${owner}/${repoName}`,
-              pr: prNumber,
-              step: step.name,
-              step_type: effectiveType,
-              failed_vendor: failedVendor,
-              fallback_vendor: fallbackVendor,
-              reason: reason.slice(0, 300),
-            })
-            log(chalk.yellow(`⚠  ${failedVendor} ${isSubscriptionLimitError(fallbackErr) ? 'hit a usage limit' : 'is unavailable'} — switching ${effectiveType} step to ${fallbackVendor}`))
-            reviewer = fallbackVendor
-            onPhaseChange(`${reviewer} ${isRecheck ? 'rechecking' : 'reviewing'}...`, { phase: startPhase })
-            await runReviewWithVendor(reviewer)
-          }
-        }
+        fileLog({
+          level: 'warn',
+          event: 'vendor_fallback',
+          repo: `${owner}/${repoName}`,
+          pr: prNumber,
+          step: step.name,
+          step_type: effectiveType,
+          failed_vendor: failedVendor,
+          fallback_vendor: fallbackVendor,
+          reason: reason.slice(0, 300),
+        })
+        log(chalk.yellow(`⚠  ${failedVendor} ${isSubscriptionLimitError(err) ? 'hit a usage limit' : 'is unavailable'} — switching ${effectiveType} step to ${fallbackVendor} (${budget.describe()})`))
+        reviewer = fallbackVendor
+        onPhaseChange(`${reviewer} ${isRecheck ? 'rechecking' : 'reviewing'}...`, { phase: startPhase })
+        await runReviewWithVendor(reviewer)
       }
 
       const activatedSkills = skillSession?.activations() ?? []

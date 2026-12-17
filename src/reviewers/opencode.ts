@@ -9,7 +9,7 @@ import { DEFAULT_REVIEW_INSTRUCTIONS } from '../lib/workflow.js'
 import { selectReviewModel } from '../lib/review-selection.js'
 import { isVendorFailoverError } from '../lib/smart-switch.js'
 import type { ReviewResult } from './claude.js'
-import { withTimeoutRetry } from '../lib/with-timeout-retry.js'
+import { ReviewBudget, withTimeoutRetry } from '../lib/with-timeout-retry.js'
 import { vendorFailureSummary } from '../lib/vendor-error-summary.js'
 import { tierTimeoutMs } from './tier-timeouts.js'
 import { buildOpenCodeEnv } from './opencode-env.js'
@@ -87,15 +87,6 @@ export function parseOpenCodeOutput(raw: string): { review: string; tokensUsed?:
 export function inferVerdictFromOpenCodeOutput(text: string): string {
   return /\bVERDICT\s*:/i.test(text) ? text : `${text}\n\nVERDICT: NEEDS WORK`
 }
-
-// Detect transient OpenCode errors that should be retried (rate limits, socket
-// disconnects). OpenCode reports these through the same shapes as codex.
-function isRetryableOpenCodeError(message: string): boolean {
-  return /socket.*closed|429|rate limit|connection.*reset|econnreset/i.test(message)
-}
-
-const MAX_OPENCODE_RETRIES = 2
-const OPENCODE_RETRY_DELAY_MS = 5000
 
 // Scans stderr bottom-up for the first fatal/error line, skipping OpenCode
 // header/log boilerplate.
@@ -224,14 +215,11 @@ async function reviewWithOpenCodeModel(
   onRetry?: (msg: string) => void,
   issueContext?: string,
   _skillSession?: SkillActivationSession,
+  budget = new ReviewBudget(timeoutMs ?? tierTimeoutMs(quality.tier)),
 ): Promise<ReviewResult> {
   const selected = selectReviewModel('opencode', quality, vendor)
   const model = selected.model
   const effort = model.includes('#') ? openCodeModelEffort(model, vendor.effort) : selected.effort
-  const tierTimeout = tierTimeoutMs(quality.tier)
-  // timeoutMs: 0 → no cap (crazy/halfcrazy); undefined → tier-based default; positive → user-specified
-  const resolvedTimeout = timeoutMs === undefined ? tierTimeout : timeoutMs === 0 ? undefined : timeoutMs
-
   const focusLine = quality.focus.length > 0
     ? `Focus areas: ${quality.focus.join(', ')}.`
     : ''
@@ -268,21 +256,20 @@ async function reviewWithOpenCodeModel(
   //
   // OpenCode V1 uses --variant; V2 uses the #variant model suffix.
   // Effort is reported only when an explicit or verified variant reaches the CLI.
-  const { baseArgs, policyFormat } = await requireOpenCodeRun()
+  const { baseArgs, policyFormat } = await requireOpenCodeRun(budget)
   const modelArgs = openCodeModelArgs(model, effort, policyFormat === 'v2')
   const args = [...baseArgs, ...modelArgs]
 
   onLog?.(`  running: opencode ${args.join(' ')}`)
 
-  let lastErr: unknown = undefined
-  for (let attempt = 1; attempt <= MAX_OPENCODE_RETRIES; attempt++) {
+  const run = async (): Promise<ReviewResult> => {
     try {
       const { result: { stdout }, retried } = await withCredentialFreeOrigin(repoDir, () => {
         // Hide any OpenCode config the untrusted checkout carries while the agent
         // runs; restore it after so a later fix step cannot stage the deletion.
         const restoreConfig = isolateCheckoutOpenCodeConfig(repoDir, false, policyFormat)
         return withTimeoutRetry(
-          resolvedTimeout,
+          budget,
           (t) => runOpenCode(args, {
             cwd: repoDir,
             timeout: t,
@@ -297,8 +284,8 @@ async function reviewWithOpenCodeModel(
             env: buildOpenCodeEnv(),
           }),
           {
-            onRetry: (effectiveMs, delayMs) =>
-              (onRetry ?? onLog)?.(`  ⏱ opencode timed out at ${effectiveMs / 1000}s — waiting ${delayMs / 1000}s and retrying once`),
+            onRetry: (elapsedMs, delayMs) =>
+              (onRetry ?? onLog)?.(`  ⏱ opencode timed out after ${elapsedMs / 1000}s — retrying in ${delayMs / 1000}s (${budget.describe()})`),
           },
         ).finally(restoreConfig)
       })
@@ -310,39 +297,26 @@ async function reviewWithOpenCodeModel(
       // with no model there is no suffix, so claiming a level would be false.
       return { review, tokensUsed, model: model ?? 'default', effort: model ? effort : undefined, retried }
     } catch (err: unknown) {
-      const execa = err as { stdout?: string; stderr?: string; message?: string; exitCode?: number; timedOut?: boolean; effectiveTimeoutMs?: number; retryDelayMs?: number }
+      const execa = err as { stdout?: string; stderr?: string; message?: string; exitCode?: number; timedOut?: boolean; retryDelayMs?: number }
       const rawStderr = execa.stderr ?? ''
-      const fullMessage = rawStderr || execa.message || ''
-
       const usageRejected = isOpenCodeUsageOutput(rawStderr)
-      if (!usageRejected && isRetryableOpenCodeError(fullMessage) && attempt < MAX_OPENCODE_RETRIES) {
-        const delay = OPENCODE_RETRY_DELAY_MS * attempt // 5s, 10s
-        onLog?.(`  opencode: transient error (${fullMessage.slice(0, 80)}), retrying in ${delay / 1000}s (attempt ${attempt}/${MAX_OPENCODE_RETRIES})...`)
-        await new Promise<void>(resolve => setTimeout(resolve, delay))
-        lastErr = err
-        continue
-      }
-
-      const effectiveMs = execa.effectiveTimeoutMs ?? resolvedTimeout
-      const retryNote = execa.retryDelayMs !== undefined ? ' (retried once)' : ''
       const summary = execa.timedOut
-        ? `timed out after ${effectiveMs !== undefined ? effectiveMs / 1000 : '?'}s${retryNote} — PR diff may be too large (tier: ${quality.tier})`
+        ? budget.timeoutSummary()
         : usageRejected
           ? OPENCODE_USAGE_SUMMARY
           : vendorFailureSummary(execa, extractOpenCodeErrorSummary)
+      if (!execa.timedOut && !usageRejected && await budget.retryTransient('opencode', summary, onRetry ?? onLog)) return run()
       const thrown = Object.assign(new Error(`opencode: ${summary}`), {
         exitCode: execa.exitCode,
         timedOut: execa.timedOut,
         stderr: rawStderr,
-        effectiveTimeoutMs: effectiveMs,
+        effectiveTimeoutMs: budget.timeoutMs,
         retryDelayMs: execa.retryDelayMs,
       })
       throw thrown
     }
   }
-
-  if (lastErr) throw lastErr
-  throw new Error('opencode: unexpected retry loop exit')
+  return run()
 }
 
 // The installed `opencode` is probed from `run --help` for each invocation
@@ -405,20 +379,24 @@ function resolveOpenCodePath(pathEnv: string | undefined): string | undefined {
   return undefined
 }
 
-async function readOpenCodeVersion(env: Record<string, string>): Promise<string | undefined> {
+async function readOpenCodeVersion(env: Record<string, string>, timeout: number): Promise<string | undefined> {
   try {
-    const { stdout } = await execa('opencode', ['--version'], { timeout: 10_000, extendEnv: false, env })
+    const { stdout } = await execa('opencode', ['--version'], { timeout, extendEnv: false, env })
     return /\d+\.\d+\.\d+\S*/.exec(stdout ?? '')?.[0]
   } catch {
     return undefined // best effort: only used to make an error message specific
   }
 }
 
-export async function probeOpenCodeCli(): Promise<OpenCodeCliInfo> {
+export async function probeOpenCodeCli(budget?: ReviewBudget): Promise<OpenCodeCliInfo> {
   const env = buildOpenCodeEnv()
+  const timeout = Math.min(10_000, budget?.remainingMs() ?? Infinity)
+  if (budget && !timeout) {
+    throw Object.assign(new Error(`opencode: ${budget.timeoutSummary()}`), { timedOut: true, effectiveTimeoutMs: budget.timeoutMs })
+  }
   const [helpAttempt, version] = await Promise.all([
     execa('opencode', ['run', '--help'], {
-      timeout: 10_000,
+      timeout,
       reject: false,
       extendEnv: false,
       env,
@@ -426,7 +404,7 @@ export async function probeOpenCodeCli(): Promise<OpenCodeCliInfo> {
       result => ({ result }),
       (error: unknown) => ({ error }),
     ),
-    readOpenCodeVersion(env),
+    readOpenCodeVersion(env, timeout),
   ])
   if ('error' in helpAttempt) {
     const detail = helpAttempt.error instanceof Error ? helpAttempt.error.message : String(helpAttempt.error)
@@ -464,8 +442,8 @@ export function opencodeRunBaseArgs(info: OpenCodeCliInfo): string[] {
 }
 
 /** Probes the installed CLI and returns the shared run args plus the policy format it accepts. */
-export async function requireOpenCodeRun(): Promise<{ baseArgs: string[]; policyFormat: OpenCodePolicyFormat }> {
-  const info = await probeOpenCodeCli()
+export async function requireOpenCodeRun(budget?: ReviewBudget): Promise<{ baseArgs: string[]; policyFormat: OpenCodePolicyFormat }> {
+  const info = await probeOpenCodeCli(budget)
   return { baseArgs: opencodeRunBaseArgs(info), policyFormat: info.policyFormat }
 }
 
@@ -593,6 +571,8 @@ const limitedModels = new Map<string, number>()
 
 export async function runOpenCodeReview(...args: OpenCodeReviewArgs): Promise<ReviewResult> {
   const quality = args[3]
+  const budget = ReviewBudget.forReviewer(args[7] ?? tierTimeoutMs(quality.tier), args[11])
+  args[11] = budget
   const pool = quality.review_models?.opencode
   if (!pool) return reviewWithOpenCodeModel(...args)
   const eligible = pool.filter(model => (limitedModels.get(model.id) ?? 0) <= Date.now())
@@ -603,11 +583,11 @@ export async function runOpenCodeReview(...args: OpenCodeReviewArgs): Promise<Re
   try {
     return await reviewWithOpenCodeModel(...nextArgs)
   } catch (err) {
-    if (!isVendorFailoverError(err)) throw err
+    if (!isVendorFailoverError(err) || !budget.canWait(0)) throw err
     limitedModels.set(selected.model, Date.now() + 15 * 60_000)
     const remaining = eligible.filter(model => model.id !== selected.model)
     if (remaining.length === 0) throw err
-    args[6]?.(`  opencode model ${selected.model} unavailable; trying another permitted review model`)
+    ;(args[8] ?? args[6])?.(`  opencode model ${selected.model} unavailable — trying another permitted review model (${budget.describe()})`)
     nextArgs[3] = { ...quality, review_models: { ...quality.review_models, opencode: remaining } }
     return runOpenCodeReview(...nextArgs)
   }

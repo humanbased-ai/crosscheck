@@ -5,12 +5,11 @@ import type { QualityConfig, VendorConfig } from '../config/schema.js'
 import { DEFAULT_REVIEW_INSTRUCTIONS } from '../lib/workflow.js'
 import { selectReviewModel, reviewModelExcluded } from '../lib/review-selection.js'
 import { primaryModelFromUsage } from '../lib/review-models.js'
-import { withTimeoutRetry } from '../lib/with-timeout-retry.js'
+import { ReviewBudget, withTimeoutRetry } from '../lib/with-timeout-retry.js'
 import { vendorFailureSummary } from '../lib/vendor-error-summary.js'
 import { tierTimeoutMs } from './tier-timeouts.js'
 import { claudeSkillBrokerArgs, renderSkillBrokerInstructions, type SkillActivationSession } from '../skills/broker.js'
 import { loadRepositoryReviewGuidance } from '../lib/repository-guidance.js'
-import { isTransientVendorError } from '../lib/smart-switch.js'
 
 const EFFORT_MAP: Record<string, string> = {
   low: 'low',
@@ -27,10 +26,6 @@ export function claudeEffort(effort?: string): string {
   return (effort && EFFORT_MAP[effort]) ?? 'medium'
 }
 
-function isRetryableClaudeError(message: string): boolean {
-  return isTransientVendorError(message) || /session limit/i.test(message)
-}
-
 function isClaudeExecutableMissing(code: string | undefined): boolean {
   if (code !== 'ENOENT') return false
   const pathEnv = process.env.PATH
@@ -42,12 +37,6 @@ function isClaudeExecutableMissing(code: string | undefined): boolean {
     try { accessSync(join(dir || '.', `claude${suffix}`), fsConstants.X_OK); return true } catch { return false }
   }))
 }
-
-const MAX_CLAUDE_RETRIES = 2
-const CLAUDE_RETRY_DELAY_MS = 5000
-
-// Sleep helper for retry delays
-const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
 export interface ReviewResult {
   review: string
@@ -84,7 +73,7 @@ export async function runClaudeReview(
   onLog?: (msg: string) => void,
   timeoutMs?: number,
   noBudgetCap?: boolean,
-  // Fires once after the first attempt times out, before the delayed retry.
+  // Reports retries without requiring routine subprocess logs.
   // Split from onLog so callers (e.g. runner) can stay silent on routine
   // `running: ...` chatter while still surfacing the retry signal live.
   onRetry?: (msg: string) => void,
@@ -92,7 +81,9 @@ export async function runClaudeReview(
   // the review to the stated goal. Omitted when enrichment is off / unresolved.
   issueContext?: string,
   skillSession?: SkillActivationSession,
+  sharedBudget?: ReviewBudget,
 ): Promise<ReviewResult> {
+  const budget = ReviewBudget.forReviewer(timeoutMs ?? tierTimeoutMs(quality.tier), sharedBudget)
   const selected = selectReviewModel('claude', quality, vendor)
   const model = selected.model
   const effort = selected.effort ? claudeEffort(selected.effort) : undefined
@@ -146,15 +137,10 @@ export async function runClaudeReview(
 
   onLog?.(`  running: claude --print --model ${model}${effort ? ` --effort ${effort}` : ''}`)
 
-  // timeoutMs: 0 → no cap (crazy/halfcrazy); undefined → tier-based default (300/600/1200s); positive → user-specified
-  const resolvedTimeout = timeoutMs === undefined ? tierTimeoutMs(quality.tier) : timeoutMs === 0 ? undefined : timeoutMs
-
-  // Retry loop for transient Claude API errors (429, socket disconnects)
-  let lastErr: unknown = undefined
-  for (let attempt = 1; attempt <= MAX_CLAUDE_RETRIES; attempt++) {
+  const run = async (): Promise<ReviewResult> => {
     try {
       const { result: { stdout }, retried } = await withTimeoutRetry(
-        resolvedTimeout,
+        budget,
         (t) => execa('claude', [...args, ...claudeSkillBrokerArgs(skillSession)], {
           cwd: repoDir,
           timeout: t,
@@ -162,8 +148,8 @@ export async function runClaudeReview(
           env: { ...process.env, CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_EFFORT_LEVEL: effort },
         }),
         {
-          onRetry: (effectiveMs, delayMs) =>
-            (onRetry ?? onLog)?.(`  ⏱ claude timed out at ${effectiveMs / 1000}s — waiting ${delayMs / 1000}s and retrying once`),
+          onRetry: (elapsedMs, delayMs) =>
+            (onRetry ?? onLog)?.(`  ⏱ claude timed out after ${elapsedMs / 1000}s — retrying in ${delayMs / 1000}s (${budget.describe()})`),
         },
       )
       const raw = stdout.trim()
@@ -184,41 +170,25 @@ export async function runClaudeReview(
         return { review: raw, model, effort, retried }
       }
     } catch (err: unknown) {
-      const execa = err as { stdout?: string; stderr?: string; message?: string; code?: string; exitCode?: number; timedOut?: boolean; effectiveTimeoutMs?: number; retryDelayMs?: number }
+      const execa = err as { stdout?: string; stderr?: string; message?: string; code?: string; exitCode?: number; timedOut?: boolean; retryDelayMs?: number }
       const rawStderr = execa.stderr?.trim() ?? ''
-      const fullMessage = rawStderr || execa.message || ''
-      
-      // Check if this is a retryable error
-      if (isRetryableClaudeError(fullMessage) && attempt < MAX_CLAUDE_RETRIES) {
-        const delay = CLAUDE_RETRY_DELAY_MS * attempt // 5s, 10s
-        onLog?.(`  claude: transient error (${fullMessage.slice(0, 80)}), retrying in ${delay / 1000}s (attempt ${attempt}/${MAX_CLAUDE_RETRIES})...`)
-        await sleep(delay)
-        lastErr = err
-        continue
-      }
-      
-      // Non-retryable error or final attempt — format and throw
-      const effectiveMs = execa.effectiveTimeoutMs ?? resolvedTimeout
-      const retryNote = execa.retryDelayMs !== undefined ? ' (retried once)' : ''
       const summary = execa.timedOut
-        ? `timed out after ${effectiveMs !== undefined ? effectiveMs / 1000 : '?'}s${retryNote} — PR diff may be too large`
+        ? budget.timeoutSummary()
         : vendorFailureSummary(execa)
+      if (!execa.timedOut && await budget.retryTransient('claude', summary, onRetry ?? onLog)) return run()
       const thrown = Object.assign(new Error(`claude: ${summary}`), {
         exitCode: execa.exitCode,
         code: execa.code,
         vendorExecutableMissing: isClaudeExecutableMissing(execa.code),
         timedOut: execa.timedOut,
         stderr: rawStderr,
-        effectiveTimeoutMs: effectiveMs,
+        effectiveTimeoutMs: budget.timeoutMs,
         retryDelayMs: execa.retryDelayMs,
       })
       throw thrown
     }
   }
-  
-  // Should not reach here, but handle the case where all retries were consumed
-  if (lastErr) throw lastErr
-  throw new Error('claude: unexpected retry loop exit')
+  return run()
 }
 
 export async function checkClaudeAuth(): Promise<{ ok: boolean; detail: string }> {

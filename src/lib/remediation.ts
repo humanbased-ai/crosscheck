@@ -16,7 +16,7 @@ export function hintForError(category: ErrorCategory, message: string): string {
         return 'transient macOS/LibreSSL SSL error — retry in a moment; or set clone_protocol: ssh in crosscheck.config.yml'
       return 'check network connectivity to github.com'
     case 'timeout':
-      return 'raise vendor.<reviewer>.timeout_sec in config, or pass --timeout 600s'
+      return 'check the reviewer logs and service availability, then adjust vendors.<reviewer>.timeout_sec or --timeout if needed'
     case 'rate_limit':
       return 'GitHub or model API rate limit — wait a few minutes and retry'
     case 'overloaded':

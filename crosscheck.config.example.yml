@@ -31,13 +31,13 @@ vendors:
     model: gpt-6.1-sol      # gpt-6-luna | gpt-6.1-sol | gpt-6-astra; unset = tier model (api-key) / CLI default (subscription)
     auth: subscription      # subscription (device-auth OAuth) | api-key
     effort: medium          # low | medium | high | xhigh | max | ultra
-    # timeout_sec: 1200     # max seconds per CLI call; unset = tier-based (300/600/1200)
+    # timeout_sec: 1200     # review seconds including retries, defaults by tier (300/600/1200)
 
   claude:
     enabled: true
     model: sonnet           # haiku | sonnet | opus
     effort: medium          # low | medium | high | max
-    # timeout_sec: 1200     # max seconds per CLI call; unset = tier-based (300/600/1200)
+    # timeout_sec: 1200     # review seconds including retries, defaults by tier (300/600/1200)
 
   # OpenCode is opt-in (disabled by default). It runs with the model and provider
   # you configure in `opencode auth login` / opencode.json; pin `model` here only
@@ -54,7 +54,7 @@ vendors:
     # (V1: --variant, V2: suffix); catalog models otherwise keep provider defaults.
     # Console prices and candidate evaluation: docs/dynamic-thoroughness.md §6.5
     effort: high              # none | high | max; custom providers only unless a variant is verified
-    # timeout_sec: 1200       # max seconds per CLI call; unset = tier-based (300/600/1200)
+    # timeout_sec: 1200       # review seconds including retries, defaults by tier (300/600/1200)
 
 # ─── Quality & Focus ─────────────────────────────────────────────────────────
 quality:
