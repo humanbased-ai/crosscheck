@@ -37,24 +37,25 @@ describe('classifyReviewerError', () => {
       })
       const out = classifyReviewerError(err)
       expect(out?.reason).toBe('timeout')
-      expect(out?.summary).toContain('claude reviewer subprocess timed out after 180s')
+      expect(out?.summary).toContain('claude review timed out (180s total budget)')
       expect(out?.details).toContain('Vendor: `claude`')
-      expect(out?.details).toContain('Configured timeout: 180s')
+      expect(out?.details).toContain('Total review budget: 180s')
       expect(out?.details).toContain('120s wait')
       expect(out?.details).toContain('timeout_sec')
+      expect(out?.details).not.toMatch(/splitting|diff may be too large/i)
     })
 
     it('omits the timeout-seconds figure when the annotation is missing', () => {
       const err = reviewerErr('codex: timed out — PR diff may be too large', { timedOut: true })
       const out = classifyReviewerError(err)
       expect(out?.reason).toBe('timeout')
-      expect(out?.summary).toBe('codex reviewer subprocess timed out')
-      expect(out?.details).not.toMatch(/Configured timeout/)
+      expect(out?.summary).toBe('codex review timed out')
+      expect(out?.details).not.toMatch(/Total review budget/)
     })
 
     it('rounds sub-second precision', () => {
       const err = reviewerErr('claude: timed out', { timedOut: true, effectiveTimeoutMs: 1_500 })
-      expect(classifyReviewerError(err)?.summary).toContain('after 2s')
+      expect(classifyReviewerError(err)?.summary).toContain('2s total budget')
     })
   })
 

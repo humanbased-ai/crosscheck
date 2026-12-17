@@ -20,7 +20,7 @@ export const VendorConfigSchema = z.object({
   model: z.string().nullable().default(null),
   auth: z.enum(['subscription', 'api-key']).default('subscription'),
   effort: z.enum(CLAUDE_EFFORT_LEVELS).default('medium'),
-  // Max wall-clock seconds for a single CLI invocation before it is killed.
+  // Max seconds for a review step including retries, or for a single fix invocation.
   // null = use the reviewer's built-in default, which is tier-based for both
   // claude and codex: 300s (fast) / 600s (balanced) / 1200s (thorough).
   // Raise this for large PRs that legitimately need longer to finish.

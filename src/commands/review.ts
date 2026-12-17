@@ -9,6 +9,8 @@ import { detectOriginFull, assignReviewer, type PROrigin } from '../github/detec
 import { runCodexReview } from '../reviewers/codex.js'
 import { runClaudeReview } from '../reviewers/claude.js'
 import { runOpenCodeReview } from '../reviewers/opencode.js'
+import { ReviewBudget } from '../lib/with-timeout-retry.js'
+import { tierTimeoutMs } from '../reviewers/tier-timeouts.js'
 import { selectReviewModel } from '../lib/review-selection.js'
 import { loadConfig, getGithubToken, getLinearCredentials, resolveReviewerToken } from '../config/loader.js'
 import { resolveLinearAuth, withWorker, isLinearConfigError, type ResolvedLinearAuth } from '../linear/identity.js'
@@ -278,14 +280,16 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
     let effort: string | undefined
     const reviewStart = Date.now()
     fileLog({ level: 'info', event: 'review_started', repo: `${owner}/${repo}`, pr: number, reviewer })
-    let elapsed = 0
-    reviewSpinner = ora(`Running ${reviewer} review...`).start()
-    const elapsedTimer = setInterval(() => { elapsed++; reviewSpinner!.text = `Running ${reviewer} review... (${elapsed}s)` }, 1000)
-
-    // Honor a per-vendor configured timeout; unset (null) → reviewer's built-in default.
-    const codexTimeoutMs = config.vendors.codex.timeout_sec == null ? undefined : config.vendors.codex.timeout_sec * 1000
-    const claudeTimeoutMs = config.vendors.claude.timeout_sec == null ? undefined : config.vendors.claude.timeout_sec * 1000
-    const opencodeTimeoutMs = config.vendors.opencode.timeout_sec == null ? undefined : config.vendors.opencode.timeout_sec * 1000
+    const timeoutSec = config.vendors[reviewer].timeout_sec
+    const timeoutMs = timeoutSec == null ? tierTimeoutMs(quality.tier) : timeoutSec * 1000
+    const budget = new ReviewBudget(timeoutMs)
+    const progress = (): string => `Running ${reviewer} review… ${budget.describe()}`
+    reviewSpinner = ora(progress()).start()
+    const elapsedTimer = setInterval(() => { reviewSpinner!.text = progress() }, 1000)
+    const retryNotice = (msg: string): void => {
+      console.log(chalk.yellow(msg))
+      fileLog({ level: 'warn', event: 'review_retry', repo: `${owner}/${repo}`, pr: number, reviewer, remaining_ms: budget.remainingMs() })
+    }
 
     try {
       if (reviewer === 'codex') {
@@ -297,11 +301,12 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
           codexVendor,
           memoryPlan?.instructions,
           msg => { reviewSpinner!.text = msg },
-          codexTimeoutMs,
-          undefined,
+          timeoutMs,
+          retryNotice,
           undefined,
           skillSession,
           config.skills.codex_full_access,
+          budget,
         ))
       } else if (reviewer === 'opencode') {
         ;({ review: reviewText, tokensUsed, model, effort } = await runOpenCodeReview(
@@ -312,10 +317,11 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
           opencodeVendor,
           memoryPlan?.instructions,
           msg => { reviewSpinner!.text = msg },
-          opencodeTimeoutMs,
-          undefined,
+          timeoutMs,
+          retryNotice,
           undefined,
           skillSession,
+          budget,
         ))
       } else {
         ;({ review: reviewText, tokensUsed, model, effort } = await runClaudeReview(
@@ -327,17 +333,19 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
           config.budget.per_review_usd,
           memoryPlan?.instructions,
           msg => { reviewSpinner!.text = msg },
-          claudeTimeoutMs,
+          timeoutMs,
           undefined,
-          undefined,
+          retryNotice,
           undefined,
           skillSession,
+          budget,
         ))
       }
     } finally {
       clearInterval(elapsedTimer)
     }
 
+    const elapsed = Math.round((Date.now() - reviewStart) / 1000)
     reviewSpinner.succeed(`Review complete (${elapsed}s)`)
     const activatedSkills = skillSession?.activations() ?? []
     if (activatedSkills.length > 0) console.log(chalk.dim(`  skills: ${formatSkillAttribution(activatedSkills)}`))

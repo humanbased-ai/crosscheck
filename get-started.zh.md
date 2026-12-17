@@ -799,6 +799,12 @@ crosscheck issue
 
 ---
 
+### 评审时限
+
+`--timeout` 为每次评审或复审设置总时限，包含模型调用、重试等待和切换评审服务的时间。优先级依次为命令行、首个评审服务的 `timeout_sec`、档位默认值（300、600 或 1200 秒）。备用服务可以有更短的时限。每次修复调用单独计时。`--no-timeout`、`--crazy` 和 `--half-crazy` 仍然取消时限。
+
+首次尝试可以用完整段时间。临时网络或服务故障可在等待 5 秒后重试一次，前提是还有可用时间。若服务提前报告超时，等待时间可以更短。认证失败或额度耗尽时不会重复请求同一服务。命令行会显示剩余时间，600 秒用完后不会再启动一次 600 秒的评审。
+
 ## 配置
 
 crosscheck 默认将配置存储在 `~/.crosscheck/config.yml`——跨项目持久化，无需每个仓库都有配置文件。也会在以下位置查找（找到第一个为止）：
@@ -831,13 +837,13 @@ vendors:
     enabled: true
     auth: subscription      # subscription | api-key
     model: gpt-5.6-terra    # 仅在 auth: api-key 时生效
-    # timeout_sec: 1200     # 单次 CLI 调用最大秒数；不设 = 按 tier（300/600/1200）
+    # timeout_sec: 1200     # 单步评审总秒数，含重试，默认按档位（300/600/1200）
 
   claude:
     enabled: true
     model: sonnet           # haiku | sonnet | opus
     effort: medium          # low | medium | high | max
-    # timeout_sec: 1200     # 单次 CLI 调用最大秒数；不设 = 180。大 PR 可调高。
+    # timeout_sec: 1200     # 单步评审总秒数，含重试，默认按档位（300/600/1200）
 
 # ── 质量 ───────────────────────────────────────────────────────────────────
 quality:

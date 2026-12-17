@@ -1232,6 +1232,12 @@ On re-runs, `onboard` updates only the fields it collected answers for. Everythi
 
 ---
 
+### Review time limits
+
+`--timeout` sets one time limit per review or recheck, including model calls, retry waits and vendor fallback. It takes precedence over the starting vendor's `timeout_sec` and the tier default (300, 600 or 1200 seconds). A fallback can use a shorter configured limit. Each fix invocation has its own timeout. `--no-timeout`, `--crazy` and `--half-crazy` still remove the limit.
+
+The first attempt can use the full time. A transient connection or service failure may trigger one retry if there is time left after a five-second wait. An early timeout can also trigger a retry with a shorter wait. Authentication failures and exhausted quotas skip same-vendor retries. The CLI shows time remaining. A 600-second budget cannot restart a second 600-second attempt.
+
 ## Configuration
 
 crosscheck stores its config in `~/.crosscheck/config.yml` by default — persistent across projects, no per-repo file needed. It also looks in these locations (first found wins):
@@ -1276,13 +1282,13 @@ vendors:
     auth: subscription      # subscription | api-key
     model: gpt-6.1-sol      # pins the review model; unset = tier model (api-key) / CLI default (subscription)
     effort: medium          # low | medium | high | xhigh | max | ultra
-    # timeout_sec: 1200     # max seconds per CLI call; unset = tier-based (300/600/1200)
+    # timeout_sec: 1200     # review seconds including retries, defaults by tier (300/600/1200)
 
   claude:
     enabled: true
     model: sonnet           # haiku | sonnet | opus
     effort: medium          # low | medium | high | max
-    # timeout_sec: 1200     # max seconds per CLI call; unset = tier-based (300/600/1200)
+    # timeout_sec: 1200     # review seconds including retries, defaults by tier (300/600/1200)
 
   # Opt-in third harness; disabled by default. Its model/provider come from
   # `opencode auth login` / opencode.json, not from a crosscheck catalog.
@@ -1298,7 +1304,7 @@ vendors:
     # (V1: --variant, V2: suffix); catalog models otherwise keep provider defaults.
     # Console prices and candidate evaluation: docs/dynamic-thoroughness.md §6.5
     effort: high              # none | high | max; custom providers unless a variant is verified
-    # timeout_sec: 1200       # max seconds per CLI call; unset = tier-based (300/600/1200)
+    # timeout_sec: 1200       # review seconds including retries, defaults by tier (300/600/1200)
 
 # ── Quality ───────────────────────────────────────────────────────────────────
 quality:

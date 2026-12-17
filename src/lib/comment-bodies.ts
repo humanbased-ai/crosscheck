@@ -208,15 +208,13 @@ export function buildFixFailedCommentBody(input: FixFailedCommentInput): string 
   ].join('\n')
 }
 
-// Prominent banner prepended to a review comment when the first review attempt
-// timed out but the delayed retry (same timeout) succeeded. Signals a transient
-// blip that resolved on its own — the user's timeout budget was respected.
+// A retry only fits when the first attempt times out before the deadline.
 export function buildRetriedReviewBanner(timeoutMs: number, delayMs: number): string {
   const timeoutSec = Math.round(timeoutMs / 1000)
   const delaySec = Math.round(delayMs / 1000)
   return `> ⏱ **Retried** — the first review attempt timed out at ${timeoutSec}s. ` +
-    `This review succeeded on the second attempt after a ${delaySec}s wait. ` +
-    `If this happens repeatedly the PR may genuinely need a longer \`timeout_sec\`.`
+    `After a ${delaySec}s wait, the retry succeeded within the remaining review budget. ` +
+    `The \`timeout_sec\` setting covers both attempts and the wait.`
 }
 
 export type ReviewFailedReason = 'timeout' | 'usage_limit' | 'subprocess_error'

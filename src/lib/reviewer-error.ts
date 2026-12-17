@@ -43,18 +43,18 @@ export function classifyReviewerError(err: unknown): ClassifiedReviewerError | n
       ? Math.round(ann.retryDelayMs / 1000)
       : undefined
     const summary = timeoutSec !== undefined
-      ? `${vendor} reviewer subprocess timed out after ${timeoutSec}s`
-      : `${vendor} reviewer subprocess timed out`
+      ? `${vendor} review timed out (${timeoutSec}s total budget)`
+      : `${vendor} review timed out`
     const detailLines = [
       `Vendor: \`${vendor}\``,
     ]
     if (timeoutSec !== undefined) {
-      detailLines.push(`Configured timeout: ${timeoutSec}s`)
+      detailLines.push(`Total review budget: ${timeoutSec}s, including attempts and waits.`)
     }
     if (retryDelaySec !== undefined) {
       detailLines.push(`Retried once after a ${retryDelaySec}s wait — second attempt also timed out.`)
     }
-    detailLines.push('', 'Consider splitting the PR or raising `vendor.<reviewer>.timeout_sec` in `crosscheck.config.yml`.')
+    detailLines.push('', `Check the reviewer logs and service availability. To allow more time, raise \`vendors.${vendor}.timeout_sec\` in \`crosscheck.config.yml\`.`)
     return { reason: 'timeout', summary, details: detailLines.join('\n') }
   }
 

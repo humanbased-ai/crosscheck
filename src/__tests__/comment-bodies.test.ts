@@ -276,6 +276,7 @@ describe('buildRetriedReviewBanner', () => {
     expect(banner).toContain('⏱ **Retried**')
     expect(banner).toContain('timed out at 180s')
     expect(banner).toContain('120s wait')
+    expect(banner).toContain('remaining review budget')
     expect(banner.startsWith('> ')).toBe(true)
   })
 
