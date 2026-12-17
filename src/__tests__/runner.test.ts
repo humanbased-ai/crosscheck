@@ -886,7 +886,8 @@ describe('pushWithNonFastForwardHandling', () => {
     expect(() => git(workDir, 'rev-parse', 'origin/main')).toThrow()
 
     const events: string[] = []
-    await pushWithNonFastForwardHandling({
+    const beforeRebase = git(workDir, 'rev-parse', 'HEAD').trim()
+    const pushedSha = await pushWithNonFastForwardHandling({
       tmpDir: workDir,
       branch: 'main',
       token: 'unused-for-local-remote',
@@ -896,6 +897,9 @@ describe('pushWithNonFastForwardHandling', () => {
       repoName: 'r',
       prNumber: 1,
     })
+
+    expect(pushedSha).toBe(git(originDir, 'rev-parse', 'main').trim())
+    expect(pushedSha).not.toBe(beforeRebase)
 
     // It hit the non-ff path and recovered (did NOT throw / fall back).
     expect(events).toContain('push_non_fast_forward')

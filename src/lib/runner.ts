@@ -37,6 +37,7 @@ import type { FixBranchPR } from '../lib/auto-fix-branch.js'
 import { prOpenToVerdictMs } from '../lib/adoption.js'
 import { buildAttributionFooter, buildFixAppliedCommentBody, buildFixFailedCommentBody, buildConflictResolvedCommentBody, buildRetriedReviewBanner } from '../lib/comment-bodies.js'
 import { linearWritePossible, loadWorkflow, loadHarnessSection, evaluateWhen, DEFAULT_REVIEW_INSTRUCTIONS, type StepResult, type WorkflowStep } from '../lib/workflow.js'
+import { reviewReceipt } from './run-outcome.js'
 import { prepareReviewPlan, finishReviewOrFallback, savePublishedReview, assertReviewFresh } from '../lib/review-memory.js'
 import type { PRPhase } from '../lib/board.js'
 import { isSubscriptionLimitError, isTransientVendorError, isVendorFailoverError } from '../lib/smart-switch.js'
@@ -358,8 +359,10 @@ export interface WorkflowResult {
    *  (e.g. a lockfile-only change). Carries the matched class id. */
   strategySkipped?: string
   // Sum of applied_count across all fix steps; 0 means fix ran but made no
-  // changes; undefined means no fix step executed in this run.
+  // changes. Suggestions leave this unset as they do not update the PR.
   fixAppliedCount?: number
+  // Stop automatic rounds until the author applies the suggested patch.
+  fixSuggested?: boolean
   // When fixAppliedCount is undefined, the reason the fix step was skipped
   // (e.g. 'fix_error', 'commit_limit_reached', 'no_vendor', 'fork_pr').
   // Lets callers distinguish transient errors from structural skips.
@@ -1122,12 +1125,17 @@ export async function pushWithNonFastForwardHandling(params: {
   owner: string
   repoName: string
   prNumber: number
-}): Promise<void> {
+}): Promise<string> {
   const { tmpDir, branch, token, log, fileLog, owner, repoName, prNumber } = params
   const env = { ...process.env, GITHUB_TOKEN: token, GH_TOKEN: token, ...gitCredentialEnv(token) }
-  
+  // A successful rebase rewrites the commit. Return the SHA of the successful
+  // attempt so statuses, deduplication and the fix card refer to the same head.
+  const head = (): string => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpDir, env, encoding: 'utf8' }).trim()
+  const fixCommitSha = head()
+
   try {
     runGitWithoutHooks(tmpDir, ['push', 'origin', `HEAD:${branch}`], env)
+    return fixCommitSha
   } catch (pushErr: unknown) {
     const pushMsg = pushErr instanceof Error ? pushErr.message : String(pushErr)
     
@@ -1141,9 +1149,6 @@ export async function pushWithNonFastForwardHandling(params: {
         branch,
       })
       log(chalk.yellow(`⚠  push rejected (non-fast-forward) — fetching latest and rebasing...`))
-      
-      // Capture the original HEAD (the fix commit) before attempting to rebase
-      const fixCommitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpDir, env, encoding: 'utf8', stdio: 'pipe' }).trim()
       
       try {
         // Fetch the latest state of the branch
@@ -1167,7 +1172,7 @@ export async function pushWithNonFastForwardHandling(params: {
           throw rebaseConflictErr
         }
         
-        // Retry the push
+        const rebasedSha = head()
         runGitWithoutHooks(tmpDir, ['push', 'origin', `HEAD:${branch}`], env)
         fileLog({
           level: 'info',
@@ -1176,7 +1181,7 @@ export async function pushWithNonFastForwardHandling(params: {
           pr: prNumber,
           branch,
         })
-        return
+        return rebasedSha
       } catch (rebaseErr: unknown) {
         // Rebase failed — log and re-throw the original error
         const rebaseMsg = rebaseErr instanceof Error ? rebaseErr.message : String(rebaseErr)
@@ -1202,6 +1207,12 @@ export async function pushWithNonFastForwardHandling(params: {
 export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult> {
   const { owner, repoName, prNumber, pr, tmpDir, token, config, origin, log, onPhaseChange, trigger } = ctx
   const triggerField = trigger !== undefined ? { trigger } : {}
+  const repoUrl = `https://github.com/${owner}/${repoName}`
+  const prUrl = `${repoUrl}/pull/${prNumber}`
+  const commentLink = (id: number): string => `${prUrl}#issuecomment-${id}`
+  const reportPush = (sha: string, label: string): void => {
+    log(`Pushed ${label} · ${repoUrl}/commit/${sha}`)
+  }
   // Review output is posted by the reviewer identity — the app installation when
   // github.app is configured, the user token otherwise. Everything that acts on
   // the repo (clone, push, locks, statuses) keeps the actor token, so a bot can
@@ -1214,6 +1225,14 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       ? reviewerToken
       : (await resolveReviewerToken(config, { owner, repo: repoName })).token,
   )
+  const postCommitSummary = async (
+    octokit: Octokit, body: string, sha: string, event: 'fix_applied_comment_posted' | 'conflict_resolved_comment_posted',
+  ): Promise<void> => {
+    const { data } = await octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
+    const url = commentLink(data.id)
+    log(`Commit comment · ${url}`)
+    fileLog({ level: 'info', event, repo: `${owner}/${repoName}`, pr: prNumber, sha, url })
+  }
   // The author's declaration lives in the PR body. Parsing it once here means
   // every card this run posts names the same author, model and effort.
   const authorAttribution = parseAuthorAttribution(pr.body ?? '')
@@ -1331,6 +1350,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
   // release the SHA as `failure` rather than `success` in that case.
   let fixPushedShaRequiresRecheck: string | null = null
   let lastFixSkipReason: string | undefined
+  let fixSuggested = false
   // A `recheck` step re-evaluates code that changed since the review it follows.
   // Running one in the same session as that review, with no fix in between, just
   // re-reviews the identical SHA and posts a duplicate verdict.
@@ -1396,6 +1416,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
   }
 
   for (const step of steps) {
+    // Even an unconditional custom recheck must never review a local suggestion.
+    if (fixSuggested) break
     currentStepName = step.name
     stepsRun.push(step.name)
     const effectiveType = getEffectiveStepType(step.type, ctx.isRecheckRun === true)
@@ -1575,7 +1597,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       }
       if (structured?.fallbackReason) {
         fileLog({ level: 'warn', event: 'structured_review_fallback', repo: `${owner}/${repoName}`, pr: prNumber, reviewer, ...stepIdentity, reason: structured.fallbackReason })
-        log(chalk.yellow(`  structured review unusable (${structured.fallbackReason}) — posting raw output without a verdict`))
+        log(chalk.yellow(`  structured review unusable (${structured.fallbackReason}) — no valid verdict`))
       }
       const parsed = parseVerdict(rawReview)
       const { clean } = parsed
@@ -1622,7 +1644,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       // reviewer ran). Omitted rather than guessed when the PR event carried no
       // created_at, so the metric never mixes real latencies with invented ones.
       const openToVerdictMs = prOpenToVerdictMs(pr.created_at, verdict)
-      fileLog({ level: 'info', event: 'review_complete', repo: `${owner}/${repoName}`, pr: prNumber, reviewer, model, ...stepIdentity, verdict, duration_ms: Date.now() - stepStart, ...(openToVerdictMs !== undefined && { open_to_verdict_ms: openToVerdictMs }), tokens_used: tokensUsed, skills_activated: activatedSkills.map(skill => skill.name), ...(inputTokens !== undefined && { input_tokens: inputTokens }), ...(outputTokens !== undefined && { output_tokens: outputTokens }), ...(ctx.round !== undefined && { round: ctx.round }), ...(ctx.roundMode && { mode: ctx.roundMode }), ...triggerField })
+      fileLog({ level: 'info', event: 'review_complete', dry_run: !!ctx.dryRun, repo: `${owner}/${repoName}`, pr: prNumber, reviewer, model, ...stepIdentity, verdict, duration_ms: Date.now() - stepStart, ...(openToVerdictMs !== undefined && { open_to_verdict_ms: openToVerdictMs }), tokens_used: tokensUsed, skills_activated: activatedSkills.map(skill => skill.name), ...(inputTokens !== undefined && { input_tokens: inputTokens }), ...(outputTokens !== undefined && { output_tokens: outputTokens }), ...(ctx.round !== undefined && { round: ctx.round }), ...(ctx.roundMode && { mode: ctx.roundMode }), ...triggerField })
 
       // Recheck verdict is stored separately to preserve the original review's commentCount on the board
       const phaseUpdate: PRPhaseData = isRecheck
@@ -1630,6 +1652,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         : { verdict, commentCount, phase: donePhase, crTokens: tokensUsed, crReviewer: reviewer, qualityTier: quality.tier }
 
       if (ctx.dryRun) {
+        log(`Dry run · ${pr.head.sha.slice(0, 12)} · ${verdict ?? 'no valid verdict in reviewer output'} · local only`)
         onPhaseChange('dry-run — comment not posted', phaseUpdate)
         log(chalk.dim(`\n--- dry-run: comment that would be posted ---\n${commentBody}\n--- end ---`))
         results[step.name] = { verdict, commentBody, tokens_used: tokensUsed, input_tokens: inputTokens, output_tokens: outputTokens, vendor: reviewer, model }
@@ -1706,8 +1729,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             fileLog({ level: 'warn', event: 'review_memory_save_failed', repo: `${owner}/${repoName}`, pr: prNumber, error: err instanceof Error ? err.message : String(err) })
           }
         }
-        const commentUrl = `github.com/${owner}/${repoName}/pull/${prNumber}`
-        fileLog({ level: 'info', event: 'comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, url: `https://${commentUrl}` })
+        const commentUrl = commentLink(commentId)
+        log(reviewReceipt(annotationSha, commentUrl, verdict, isRecheck))
+        fileLog({ level: 'info', event: 'comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, sha: annotationSha, url: commentUrl })
 
         // A posted verdict that blocks the merge is the product's whole reason to
         // exist, so it gets its own event rather than being re-derived downstream.
@@ -1730,7 +1754,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             const linearResult = await notifyLinear({
               auth: stepAuth,
               config: config.linear,
-              pr: { branch: pr.head.ref, title: pr.title, body: pr.body ?? '', url: `https://${commentUrl}`, sha: annotationSha },
+              pr: { branch: pr.head.ref, title: pr.title, body: pr.body ?? '', url: prUrl, sha: annotationSha },
               verdict: verdict ?? null,
               reviewer,
               origin,
@@ -1764,6 +1788,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       }
 
       if (ctx.dryRun) { skipFix('dry_run'); continue }
+      if (pr.head.repo?.full_name !== pr.base.repo.full_name) { skipFix('fork_pr'); continue }
 
       // Migration gate: honor legacy opt-out fields while users migrate to workflow.yml.
       const legacyDisabled = config.post_review.auto_fix.enabled === false
@@ -1880,6 +1905,14 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       // model here, and the balanced 600s budget would cut it off.
       const tierMs = tierTimeoutMs(quality.tier)
       const skillSession = skillSessionFor(step.name, effectiveType)
+      // An interrupted vendor can leave staged or untracked edits. Never let
+      // another vendor or a later recheck inherit that partial patch.
+      const assertNoPartialFix = (): void => {
+        const status = execFileSync('git', ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], {
+          cwd: tmpDir, encoding: 'utf8',
+        })
+        if (status.trim()) throw new Error('Fixer left uncommitted changes without a completed fix. Retry in a fresh clone.')
+      }
       const runFix = async (v: Vendor) => {
         if (v === 'codex') {
           return runCodexFixStep(
@@ -1908,6 +1941,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         ;({ appliedCount, changedFiles: fixChangedFiles, tokensUsed: fixTokensUsed, effort: fixEffort } = await runFix(vendor))
       } catch (err) {
         if (err instanceof CompromisedCloneError) throw err
+        assertNoPartialFix()
         logError({ repo: `${owner}/${repoName}`, pr: prNumber, phase: 'fix', attempt: 1, vendor }, err)
         const fallbackVendor = resolveLimitFallbackVendor(vendor, effectiveType, config)
         if (isVendorFailoverError(err)) {
@@ -1922,6 +1956,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             activeVendor = fallbackVendor
           } catch (fallbackErr) {
             if (fallbackErr instanceof CompromisedCloneError) throw fallbackErr
+            assertNoPartialFix()
             logError({ repo: `${owner}/${repoName}`, pr: prNumber, phase: 'fix', attempt: 1, vendor: fallbackVendor }, fallbackErr)
             activeVendor = fallbackVendor  // retry uses the fallback vendor since primary already failed
             fixErr = fallbackErr
@@ -1943,6 +1978,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           fixErr = undefined
         } catch (retryErr) {
           if (retryErr instanceof CompromisedCloneError) throw retryErr
+          assertNoPartialFix()
           logError({ repo: `${owner}/${repoName}`, pr: prNumber, phase: 'fix', attempt: 2 }, retryErr)
           fixErr = retryErr
         }
@@ -1954,8 +1990,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
 
       // Every delivery mode (commit card, fix PR, suggested-diff comment) closes
       // with the same footer as a review comment.
-      const fixAttributionFooter = (): string => buildAttributionFooter({
-        action: 'Fixed',
+      const fixAttributionFooter = (action = 'Fixed'): string => buildAttributionFooter({
+        action,
         vendor: activeVendor,
         model: activeVendor === 'codex' ? codexFixModel : activeVendor === 'opencode' ? opencodeFixModel : claudeFixModel,
         effort: fixEffort,
@@ -1968,7 +2004,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         if (isRetryableFixError(fixErr)) {
           try {
             const octokit = await reviewOctokit()
-            await octokit.rest.issues.createComment({
+            const { data } = await octokit.rest.issues.createComment({
               owner, repo: repoName, issue_number: prNumber,
               body: buildFixFailedCommentBody({
                 prUrl: pr.html_url,
@@ -1979,7 +2015,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
                 skills: activatedSkills,
               }),
             })
-            fileLog({ level: 'info', event: 'fix_failed_comment_posted', repo: `${owner}/${repoName}`, pr: prNumber })
+            const url = commentLink(data.id)
+            log(chalk.yellow(`⚠  Fix failed · ${url}`))
+            fileLog({ level: 'info', event: 'fix_failed_comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, url })
           } catch { /* best-effort notification */ }
         }
         // The review was already posted — treat fix failure as a skipped step so the
@@ -1989,6 +2027,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       }
 
       if (appliedCount === 0) {
+        assertNoPartialFix()
         onPhaseChange('', { phase: 'fixed', fixCount: 0, fixTokens: fixTokensUsed })
         // Log the zero-change outcome explicitly: without this, a fix that ran but
         // applied nothing leaves no event at all, so the log/`diagnose` can't tell
@@ -2001,11 +2040,40 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         continue
       }
 
-      const isFork = pr.head.repo?.full_name !== pr.base.repo.full_name
-      if (isFork) { skipFix('fork_pr'); continue }
-
       const deliveryMode = config.post_review.auto_fix.delivery.mode
       const landing = resolveFixLanding(deliveryMode)
+
+      const postSuggestion = async (base: 'HEAD' | 'HEAD~1', explanation?: string): Promise<void> => {
+        const baseSha = execFileSync('git', ['rev-parse', base], { cwd: tmpDir, encoding: 'utf8' }).trim()
+        const diffArgs = base === 'HEAD' ? ['--cached', baseSha] : [baseSha, 'HEAD']
+        const patch = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', ...diffArgs], {
+          cwd: tmpDir, encoding: 'utf8',
+        })
+        if (!patch.trim()) throw new Error('Cannot suggest fixes: the fixer produced an empty patch.')
+        const limit = 16_000
+        const body = [
+          '### Suggested fixes (crosscheck auto-fix)',
+          '',
+          ...(explanation ? [explanation, ''] : []),
+          '```diff',
+          patch.slice(0, limit),
+          '```',
+          ...(patch.length > limit ? ['', '_Patch truncated. Only the first 16,000 characters are shown._'] : []),
+          '',
+          fixAttributionFooter('Suggested'),
+        ].join('\n')
+        const { data } = await (await reviewOctokit()).rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
+        const url = commentLink(data.id)
+        fixSuggested = true
+        log(`Suggested patch · ${baseSha.slice(0, 12)} · PR branch unchanged · ${url}`)
+        onPhaseChange('fix suggested', { fixCount: 0, phase: 'fixed', fixTokens: fixTokensUsed })
+        fileLog({
+          level: 'info', event: 'fix_suggested', sha: baseSha, url, repo: `${owner}/${repoName}`, pr: prNumber,
+          vendor: activeVendor, suggested_count: appliedCount, delivery: 'comment', tokens_used: fixTokensUsed,
+          skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField,
+        })
+        results[step.name] = { tokens_used: fixTokensUsed, vendor: activeVendor, commentUrl: url }
+      }
 
       if (landing === 'branch') {
         const fixModel = activeVendor === 'codex' ? codexFixModel : activeVendor === 'opencode' ? (opencodeFixModel ?? 'default') : claudeFixModel
@@ -2017,8 +2085,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           '-m',
           buildCommitTrailers({ reviewer: activeVendor, model: fixModel, step: 'fix', service: 'crosscheck' }),
         ])
-        const newSha = execSync('git rev-parse HEAD', { cwd: tmpDir, encoding: 'utf8' }).trim()
-        await pushWithNonFastForwardHandling({
+        const newSha = await pushWithNonFastForwardHandling({
           tmpDir,
           branch: pr.head.ref,
           token,
@@ -2047,7 +2114,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             fileLog({ level: 'warn', event: 'remote_lock_refresh_failed', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha, error: err instanceof Error ? err.message : String(err) })
           }
         }
-        onPhaseChange('fixed ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
+        reportPush(newSha, 'fix')
+        onPhaseChange('fix pushed', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
         fileLog({ level: 'info', event: 'fix_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor: activeVendor, applied_count: appliedCount, sha: newSha, delivery: 'commit', tokens_used: fixTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField })
 
         // Post a summary comment so the silent commit push is visible on the timeline
@@ -2065,9 +2133,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             author: authorAttribution ?? undefined,
             skills: activatedSkills,
           })
-          await octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
-          fileLog({ level: 'info', event: 'fix_applied_comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha })
+          await postCommitSummary(octokit, body, newSha, 'fix_applied_comment_posted')
         } catch (err) {
+          log(chalk.yellow('⚠  Commit pushed, but the summary comment could not be posted.'))
           fileLog({ level: 'warn', event: 'fix_applied_comment_failed', repo: `${owner}/${repoName}`, pr: prNumber, error: err instanceof Error ? err.message : String(err) })
         }
 
@@ -2088,11 +2156,10 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           '-m',
           buildCommitTrailers({ reviewer: activeVendor, model: fixModel, step: 'fix', service: 'crosscheck' }),
         ])
-        const newSha = execSync('git rev-parse HEAD', { cwd: tmpDir, encoding: 'utf8' }).trim()
-
+        let newSha: string
         let landedOnBranch = false
         try {
-          await pushWithNonFastForwardHandling({
+          newSha = await pushWithNonFastForwardHandling({
             tmpDir,
             branch: pr.head.ref,
             token,
@@ -2104,11 +2171,12 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           })
           landedOnBranch = true
         } catch (pushErr: unknown) {
+          newSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpDir, encoding: 'utf8' }).trim()
           fileLog({ level: 'warn', event: 'fix_branch_push_fell_back', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha, branch: pr.head.ref, error: pushErr instanceof Error ? pushErr.message.slice(0, 500) : String(pushErr), fallback: 'pull_request' })
         }
-        ctx.crosscheckShas.add(newSha)
 
         if (landedOnBranch) {
+          ctx.crosscheckShas.add(newSha)
           // Fix landed on the PR branch — mirror `commit` delivery exactly: set the
           // pending status the following recheck releases, and post the fix-applied
           // comment so the push is visible on the PR timeline.
@@ -2124,7 +2192,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
               fileLog({ level: 'warn', event: 'remote_lock_refresh_failed', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha, error: err instanceof Error ? err.message : String(err) })
             }
           }
-          onPhaseChange('fixed ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
+          reportPush(newSha, 'fix')
+          onPhaseChange('fix pushed', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
           fileLog({ level: 'info', event: 'fix_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor: activeVendor, applied_count: appliedCount, sha: newSha, delivery: 'commit', tokens_used: fixTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField })
           try {
             const octokit = await reviewOctokit()
@@ -2139,9 +2208,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
               author: authorAttribution ?? undefined,
               skills: activatedSkills,
             })
-            await octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
-            fileLog({ level: 'info', event: 'fix_applied_comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha })
+            await postCommitSummary(octokit, body, newSha, 'fix_applied_comment_posted')
           } catch (err) {
+            log(chalk.yellow('⚠  Commit pushed, but the summary comment could not be posted.'))
             fileLog({ level: 'warn', event: 'fix_applied_comment_failed', repo: `${owner}/${repoName}`, pr: prNumber, error: err instanceof Error ? err.message : String(err) })
           }
           results[step.name] = { applied_count: appliedCount, tokens_used: fixTokensUsed, vendor: activeVendor }
@@ -2167,28 +2236,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           const deliverFixAsComment = async (outcome: { event: string; reason: string; branch: string; notice: string; explanation: string }) => {
             fileLog({ level: 'warn', event: outcome.event, repo: `${owner}/${repoName}`, pr: prNumber, branch: outcome.branch, reason: outcome.reason })
             log(chalk.yellow(`⚠  ${outcome.notice}`))
-            let patch = ''
-            try { patch = execSync('git diff HEAD~1', { cwd: tmpDir, encoding: 'utf8' }) } catch { /* fall through to the empty check */ }
-            if (patch) {
-              await (await reviewOctokit()).rest.issues.createComment({
-                owner, repo: repoName, issue_number: prNumber,
-                body: [
-                  '### Suggested fixes (crosscheck auto-fix)',
-                  '',
-                  outcome.explanation,
-                  '',
-                  '```diff',
-                  patch.slice(0, 16000),
-                  '```',
-                  '',
-                  fixAttributionFooter(),
-                ].join('\n'),
-              })
-            }
+            await postSuggestion('HEAD~1', outcome.explanation)
             restorePRHeadInClone()
-            onPhaseChange('fixed ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
-            fileLog({ level: 'info', event: 'fix_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor: activeVendor, applied_count: appliedCount, sha: newSha, delivery: 'comment', tokens_used: fixTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField })
-            results[step.name] = { applied_count: appliedCount, tokens_used: fixTokensUsed, vendor: activeVendor }
           }
 
           // Ask whether the intended base still exists BEFORE pushing anything. The most
@@ -2357,6 +2406,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             }
             fixPrNumber = fixPr.number
           }
+          ctx.crosscheckShas.add(newSha)
           if (config.post_review.auto_fix.delivery.label) {
             try {
               await octokit.rest.issues.addLabels({
@@ -2364,23 +2414,17 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
               })
             } catch { /* label may not exist in this repo — skip */ }
           }
-          onPhaseChange('fixed ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
+          reportPush(newSha, 'fix to a separate branch')
+          log(`Fix PR · ${repoUrl}/pull/${fixPrNumber} · original PR branch unchanged`)
+          onPhaseChange('fix PR updated', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
           fileLog({ level: 'info', event: 'fix_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor: activeVendor, applied_count: appliedCount, sha: newSha, delivery: 'pull_request', fix_pr: fixPrNumber, tokens_used: fixTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField })
           results[step.name] = { applied_count: appliedCount, tokens_used: fixTokensUsed, vendor: activeVendor }
         }
 
       } else {
-        // comment: post the diff as a suggested-fix comment, no code push needed (works for fork PRs too)
-        let patch = ''
-        try { patch = execSync('git diff', { cwd: tmpDir, encoding: 'utf8' }) } catch { /* ignore */ }
-        if (patch) {
-          const octokit = await reviewOctokit()
-          const body = `### Suggested fixes (crosscheck auto-fix)\n\n\`\`\`diff\n${patch.slice(0, 16000)}\n\`\`\`\n\n${fixAttributionFooter()}`
-          await octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
-        }
-        onPhaseChange('fixed ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
-        fileLog({ level: 'info', event: 'fix_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor: activeVendor, applied_count: appliedCount, delivery: 'comment', tokens_used: fixTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField })
-        results[step.name] = { applied_count: appliedCount, tokens_used: fixTokensUsed, vendor: activeVendor }
+        // Stage in the disposable clone so the patch includes added files too.
+        runGitWithoutHooks(tmpDir, ['add', '-A'])
+        await postSuggestion('HEAD')
       }
 
     } else if (effectiveType === 'conflict-resolve') {
@@ -2553,8 +2597,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         '-m',
         buildCommitTrailers({ reviewer: vendor, model: conflictResolveModel ?? 'default', step: 'conflict-resolve', service: 'crosscheck' }),
       ])
-      const newSha = execSync('git rev-parse HEAD', { cwd: tmpDir, encoding: 'utf8' }).trim()
-      await pushWithNonFastForwardHandling({
+      const newSha = await pushWithNonFastForwardHandling({
         tmpDir,
         branch: pr.head.ref,
         token,
@@ -2577,7 +2620,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       } catch (err) {
         fileLog({ level: 'warn', event: 'remote_lock_refresh_failed', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha, error: err instanceof Error ? err.message : String(err) })
       }
-      onPhaseChange('conflicts resolved ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: resolveTokensUsed })
+      reportPush(newSha, 'conflict resolution')
+      onPhaseChange('conflict resolution pushed', { fixCount: appliedCount, phase: 'fixed', fixTokens: resolveTokensUsed })
       fileLog({ level: 'info', event: 'conflict_resolve_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor, conflicts_resolved: conflictedFiles.length, sha: newSha, tokens_used: resolveTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - conflictResolveStepStart, ...triggerField })
 
       // Post a summary comment so the silent merge-commit push is visible on the
@@ -2596,9 +2640,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           skills: activatedSkills,
           vendor,
         })
-        await octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
-        fileLog({ level: 'info', event: 'conflict_resolved_comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha })
+        await postCommitSummary(octokit, body, newSha, 'conflict_resolved_comment_posted')
       } catch (err) {
+        log(chalk.yellow('⚠  Commit pushed, but the summary comment could not be posted.'))
         fileLog({ level: 'warn', event: 'conflict_resolved_comment_failed', repo: `${owner}/${repoName}`, pr: prNumber, error: err instanceof Error ? err.message : String(err) })
       }
 
@@ -2615,6 +2659,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
   return {
     verdict: verdict ?? null,
     fixAppliedCount,
+    ...(fixSuggested ? { fixSuggested: true } : {}),
     stepOutcomes: summariseStepOutcomes(stepsRun, results),
     ...(fixAppliedCount === undefined && lastFixSkipReason !== undefined && { fixSkipReason: lastFixSkipReason }),
     ...(latestReviewResult?.commentBody && {

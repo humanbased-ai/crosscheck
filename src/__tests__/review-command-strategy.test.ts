@@ -168,6 +168,8 @@ describe('crosscheck review under quality.mode: smart', () => {
     expect(quality.tier).toBe('balanced')
     expect(vendor.effort).toBe('medium')
     expect(citation()).toMatchObject({ classId: 'standard', tier: 'balanced' })
+    expect(printed()).toContain(`${PR.html_url}#issuecomment-1`)
+    expect(eventsNamed('comment_posted')[0]).toMatchObject({ sha: PR.head.sha, url: `${PR.html_url}#issuecomment-1` })
     expect(eventsNamed('strategy_resolved')[0]).toMatchObject({ pr_class: 'standard', tier: 'balanced', effort: 'medium' })
     // The class tier matches the configured one, so nothing was overridden.
     expect(eventsNamed('strategy_overrode_configured_tier')).toHaveLength(0)

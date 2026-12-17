@@ -15,6 +15,7 @@ import { resolveLinearAuth, withWorker, isLinearConfigError, type ResolvedLinear
 import { notifyLinear } from '../linear/notify.js'
 import { normalizeVendor, VENDOR_ALIAS_HINT, type Vendor } from '../lib/vendor.js'
 import { initLogger, log as fileLog, logError } from '../lib/logger.js'
+import { reviewReceipt } from '../lib/run-outcome.js'
 import { parseVerdict, formatVerdict, prependVerdictToComment, NULL_VERDICT_WARNING, applySeverityGate, SEVERITY_GATE_NOTE, DOC_ONLY_GATE_NOTE, detectInconclusiveReview } from '../lib/verdict.js'
 import { clonePRForReview, BaseRefUnavailableError, changedFilesVsBase } from '../lib/clone.js'
 import { isDocOnlyChange } from '../lib/review-strategy.js'
@@ -378,7 +379,6 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
       fileLog({ level: 'info', event: 'verdict_severity_gated', repo: `${owner}/${repo}`, pr: number, reviewer, raw_verdict: parsed.verdict, gated_verdict: verdict, reason: gate.reason })
     }
     fileLog({ level: 'info', event: 'review_complete', repo: `${owner}/${repo}`, pr: number, reviewer, model, verdict: verdict ?? undefined, duration_ms: Date.now() - reviewStart, tokens_used: tokensUsed, skills_activated: activatedSkills.map(skill => skill.name) })
-    console.log(`  ${formatVerdict(verdict)}`)
     const gateNote = gate.reason === 'doc_only' ? DOC_ONLY_GATE_NOTE : SEVERITY_GATE_NOTE
     const reviewBody = verdict === null
       ? `${NULL_VERDICT_WARNING}\n\n${clean}`
@@ -390,7 +390,7 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
     const postingToken = config.github.app.app_id === null
       ? reviewerToken
       : (await resolveReviewerToken(config, { owner, repo })).token
-    await postReviewComment(
+    const commentId = await postReviewComment(
       createGithubClient(postingToken), owner, repo, number, reviewBody, reviewer, config.brand, origin, verdict ?? undefined, undefined, false, model, 'review', 1, pr.head.sha, undefined, undefined, activatedSkills, effort,
       strategyCitation(reviewer === 'codex' ? config.vendors.codex : reviewer === 'opencode' ? config.vendors.opencode : config.vendors.claude, strategy, appliedStrategy, model),
       parseAuthorAttribution(pr.body ?? '') ?? undefined,
@@ -403,8 +403,10 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
         fileLog({ level: 'warn', event: 'review_memory_save_failed', repo: `${owner}/${repo}`, pr: number, error: err instanceof Error ? err.message : String(err) })
       }
     }
-    fileLog({ level: 'info', event: 'comment_posted', repo: `${owner}/${repo}`, pr: number, url: prUrl })
-    console.log(chalk.green(`\n✓ Review posted to ${prUrl}\n`))
+    const url = `https://github.com/${owner}/${repo}/pull/${number}#issuecomment-${commentId}`
+    fileLog({ level: 'info', event: 'comment_posted', repo: `${owner}/${repo}`, pr: number, sha: pr.head.sha, url })
+    console.log(reviewReceipt(pr.head.sha, url, verdict))
+    if (verdict) console.log(`  ${formatVerdict(verdict)}`)
 
     if (linearAuth) {
       const linear = await notifyLinear({

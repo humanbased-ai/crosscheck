@@ -666,6 +666,8 @@ crosscheck review https://github.com/owner/repo/pull/245,https://github.com/othe
 
 Runs the configured workflow against one or more PRs: review → (fix → recheck) × `max_rounds`. The PR argument accepts the [multi-PR spec syntax](#multi-pr-syntax). Without `--steps`, `detect-step` determines where to resume from live PR history (skipping steps already completed for the current HEAD), then runs all remaining steps from that point. Pass `--steps` explicitly to restrict to specific steps.
 
+`Workflow complete` means the command finished. Look for `APPROVE`, `NEEDS WORK` or `BLOCK` beside the reviewed commit and follow the link to its comment. A suggested patch leaves the PR branch unchanged until someone applies it. A pushed fix links to the commit and, when applicable, a separate fix PR. Dry runs label the result as local. If the reviewer returned no valid verdict, the CLI says so.
+
 Loops autonomously through fix→recheck cycles up to the `max_rounds` value configured in `workflow.yml` (default: 1). Use `--crazy` (loop until `APPROVE`) or `--half-crazy` (loop until not `BLOCK`) to bypass `max_rounds` entirely.
 
 When the spec selects more than one PR, each PR runs in its own subprocess and they execute concurrently (one agent per PR by default). Use `--concurrent <n>` to cap parallelism, or `--sequential` to run one at a time.

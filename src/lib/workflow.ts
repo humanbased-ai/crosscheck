@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'fs'
+import { existsSync, lstatSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
 import yaml from 'js-yaml'
@@ -17,7 +17,7 @@ export const WorkflowStepSchema = z.object({
 
 export const WorkflowSchema = z.object({
   on: z.array(z.string()).default(['opened', 'synchronize']),
-  steps: z.array(WorkflowStepSchema),
+  steps: z.array(WorkflowStepSchema).min(1),
 })
 
 export type WorkflowStep = z.infer<typeof WorkflowStepSchema>
@@ -134,8 +134,10 @@ export function loadWorkflow(operatorDir?: string): WorkflowStep[] {
     join(homedir(), '.crosscheck', 'workflow.yml'),
   ]
   for (const path of candidates) {
-    if (!existsSync(path)) continue
     try {
+      // Only absence permits fallback. An unreadable or broken override may
+      // be the only thing keeping this repository review-only.
+      if (!lstatSync(path, { throwIfNoEntry: false })) continue
       const raw = yaml.load(readFileSync(path, 'utf8'))
       const steps = WorkflowSchema.parse(raw).steps
       // Resolve any `harness: file.md#section` ref into the step's instructions.
@@ -144,8 +146,15 @@ export function loadWorkflow(operatorDir?: string): WorkflowStep[] {
         const resolved = loadHarnessSection(step.harness, operatorDir)
         return resolved ? { ...step, instructions: resolved } : step
       })
-    } catch {
-      // Malformed workflow file — fall through to default
+    } catch (err: unknown) {
+      let reason = err instanceof Error ? err.message : String(err)
+      if (err instanceof z.ZodError) {
+        reason = err.issues.map(issue => `${issue.path.join('.') || 'workflow'}: ${issue.message}`).join(', ')
+      } else if (err instanceof yaml.YAMLException) {
+        // Exclude the YAML source snippet from console output.
+        reason = err.reason + (err.mark ? ` at line ${err.mark.line + 1}, column ${err.mark.column + 1}` : '')
+      }
+      throw new Error(`Invalid workflow at ${path}: ${reason}`)
     }
   }
   return DEFAULT_WORKFLOW

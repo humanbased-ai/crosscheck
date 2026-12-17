@@ -22,6 +22,7 @@ import { isTransientVendorError } from '../lib/smart-switch.js'
 // Infer the verdict from the highest severity present and append it so parseVerdict() can
 // extract it. Only called when the output doesn't already contain a VERDICT: token.
 export function inferVerdictFromCodexOutput(text: string): string {
+  if (!text.trim()) throw new Error('Codex returned an empty review. Retry the review before accepting this commit.')
   if (/\[P0\]/i.test(text) || /\[P1\]/i.test(text)) return 'BLOCK'
   if (/\[P2\]/i.test(text) || /\[P3\]/i.test(text)) return 'NEEDS WORK'
   return 'APPROVE'
@@ -135,7 +136,7 @@ function parseCodexFinalMessage(output: string): string | undefined {
     .filter(event => event.type === 'item.completed')
     .map(event => event.item)
     .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item))
-    .filter(item => item.type === 'agent_message' && typeof item.text === 'string')
+    .filter(item => item.type === 'agent_message' && item.phase !== 'commentary' && typeof item.text === 'string')
     .map(item => item.text as string)
   return messages.at(-1)
 }
@@ -279,6 +280,11 @@ async function reviewWithCodexModel(
               (onRetry ?? onLog)?.(`  ⏱ codex timed out at ${effectiveMs / 1000}s — waiting ${delayMs / 1000}s and retrying once`),
           },
         ))
+
+        // A wrapper may exit successfully even when the turn failed after
+        // streaming progress. Never treat those earlier messages as a review.
+        const failure = codexTurnFailureMessage(result.stdout)
+        if (failure) throw Object.assign(new Error(failure), { stdout: result.stdout })
 
         // Fall back to stdout only if the agent wrote no final message — an
         // aborted run leaves the file empty and stdout is then all there is.

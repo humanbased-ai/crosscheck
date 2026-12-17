@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { homedir } from 'os'
 import yaml from 'js-yaml'
@@ -84,27 +84,23 @@ function buildRepoWorkflowFile(owner: string, name: string, steps: RepoWorkflowS
   ].join('\n')
 }
 
-// Reads the per-repo override file and returns its step-type list, or undefined
-// when there is no override (file absent) or the file is unreadable/malformed —
-// in which case the repo falls back to the global workflow.
+// Only a missing override permits the full global workflow. A broken override
+// may be protecting a review-only repo from automatic pushes.
 export function readRepoWorkflowStepTypes(
   owner: string,
   name: string,
   workflowsDir: string = defaultRepoWorkflowsDir(),
 ): RepoWorkflowStep[] | undefined {
   const path = perRepoWorkflowPath(owner, name, workflowsDir)
-  if (!existsSync(path)) return undefined
   try {
+    if (!lstatSync(path, { throwIfNoEntry: false })) return undefined
     const raw = yaml.load(readFileSync(path, 'utf8')) as { steps?: unknown }
     const parsed = RepoWorkflowStepsSchema.safeParse(raw?.steps)
     if (parsed.success) return parsed.data
   } catch { /* fall through to the warning below */ }
-  // The file exists but did not parse into a valid override. Returning undefined
-  // reverts the repo to the global workflow — a fail-open toward MORE action on a
-  // repo the operator may have deliberately locked down (e.g. review-only) — so
-  // surface it in the log rather than swallowing it silently.
+  console.warn(`⚠ Invalid or unreadable workflow override at ${path}. Using review only. ${STEP_HINT}`)
   log({ level: 'warn', event: 'repo_workflow_override_unreadable', repo: `${owner}/${name}`, path })
-  return undefined
+  return ['review']
 }
 
 export function writeRepoWorkflowStepTypes(

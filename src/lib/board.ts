@@ -252,7 +252,9 @@ function truncateVisible(s: string, max: number): string {
 const NOTICE_PREFIX = /^(?:\x1B\[[0-9;]*m)*\s*[⚠✗]/
 
 export function isNoticeLine(msg: string): boolean {
+  // Show delivery links in watch mode as well as in the file log.
   return NOTICE_PREFIX.test(msg) || msg.includes('\n')
+    || /^(?:Review posted|Recheck posted|Pushed |Suggested patch|Commit comment|Fix PR ·)/.test(msg)
 }
 
 // ── Page keys ─────────────────────────────────────────────────────────────────

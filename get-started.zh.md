@@ -477,6 +477,8 @@ crosscheck review https://github.com/owner/repo/pull/123 --reviewer claude
 
 对单个 PR 执行完整配置的工作流：审查 → 自动修复 → 复查。`crosscheck review` 在发布评论后停止，`crosscheck run` 会完成闭环——如果发现问题，原作者 Agent 会打开修复 PR，crosscheck 随后对其进行复查。
 
+`Workflow complete` 表示命令执行结束。请在对应的提交号旁查看评审结论（`APPROVE`、`NEEDS WORK` 或 `BLOCK`），点击链接可查看原评论。建议补丁需要手动应用，原 PR 分支保持不变。已推送的修复会显示提交链接，如果另开了修复 PR，也会显示对应链接。试跑会标明结果仅在本地可见。评审未返回有效结论时，命令行会说明原因。
+
 ```bash
 crosscheck run https://github.com/owner/repo/pull/123
 crosscheck run https://github.com/owner/repo/pull/123 --reviewer claude
