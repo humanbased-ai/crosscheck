@@ -36,7 +36,9 @@ export function loadConfig(explicitPath?: string): Config {
 }
 
 // Shared by getGithubToken() and status.ts so both resolve through identical logic.
-export function getGithubTokenSource(): { token: string; source: 'gh-keyring' | 'env' | 'app' } | null {
+type GitHubCredential = { token: string; source: 'gh-keyring' | 'env' | 'app' }
+
+export function getGithubTokenSource(): GitHubCredential | null {
   // A GitHub App installation token, when one is supplied, outranks both the
   // keyring and `GITHUB_TOKEN`. It has to: the whole point of `CROSSCHECK_APP_*`
   // is that the verdict is posted by the App rather than by a person's account,
@@ -82,8 +84,12 @@ export function getGithubTokenSource(): { token: string; source: 'gh-keyring' | 
 }
 
 export function getGithubToken(): string {
+  return requireGithubTokenSource().token
+}
+
+export function requireGithubTokenSource(): GitHubCredential {
   const result = getGithubTokenSource()
-  if (result) return result.token
+  if (result) return result
   throw new Error(
     'No GitHub token found.\n' +
     '  Option 1: run: gh auth login\n' +

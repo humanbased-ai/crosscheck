@@ -1,3 +1,4 @@
+import { buildExecutionPlan, formatExecutionPlan } from '../lib/execution-plan.js'
 import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -6,11 +7,11 @@ import { isTrustedReviewAuthor } from '../lib/reviewer-identity.js'
 import { execa } from 'execa'
 import { parseDuration } from '../lib/durations.js'
 import ora from 'ora'
-import { createGithubClient, fetchIssueComment } from '../github/client.js'
+import { createGithubClient, displayLogin, fetchIssueComment } from '../github/client.js'
 import { parseAnnotation } from '../lib/annotation.js'
 import { fetchStandingVerdictRecords, fetchStepHistoryWithRetry, identifyNextWorkflowStep } from '../lib/pr-workflow-state.js'
 import { detectOriginFull, assignReviewer } from '../github/detector.js'
-import { loadConfig, getGithubToken, getLinearApiKey, getLinearCredentials } from '../config/loader.js'
+import { loadConfig, resolveConfigPath, requireGithubTokenSource, getLinearApiKey, getLinearCredentials } from '../config/loader.js'
 import { enrichIssueContext } from '../issues/enrich.js'
 import { normalizeVendor, VENDOR_ALIAS_HINT, type Vendor } from '../lib/vendor.js'
 import { initLogger, log as fileLog, logError, classifyError } from '../lib/logger.js'
@@ -265,13 +266,17 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
     }
   }
 
-  const config = loadConfig(opts.config)
+  const loadedConfigPath = resolveConfigPath(opts.config)
+  const config = loadConfig(loadedConfigPath ?? undefined)
   initLogger(config.logs)
   fileLog({ level: 'info', event: 'session_start', command: 'run', pr_url: prUrl, ...(opts.roundMode && { round_mode: opts.roundMode }) })
 
   let token: string
+  let actorIsApp: boolean
   try {
-    token = getGithubToken()
+    const credential = requireGithubTokenSource()
+    token = credential.token
+    actorIsApp = credential.source === 'app'
   } catch (err) {
     logError({ command: 'run', phase: 'auth' }, err)
     console.error(chalk.red(`✗ ${err instanceof Error ? err.message : String(err)}`))
@@ -287,7 +292,10 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
 
   const spinner = ora(`Fetching PR #${number}...`).start()
   const octokit = createGithubClient(token)
-  const { data: prData } = await octokit.rest.pulls.get({ owner, repo, pull_number: number })
+  const [{ data: prData }, reviewerLogin] = await Promise.all([
+    octokit.rest.pulls.get({ owner, repo, pull_number: number }),
+    config.github.app.app_id === null && !actorIsApp ? displayLogin(octokit) : null,
+  ])
   const closedSkip = closedPRSkip(prData)
   if (closedSkip) {
     spinner.info(`PR #${number} is ${closedSkip.status} — nothing to do`)
@@ -531,6 +539,17 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
     ...(prData.labels !== undefined && { labels: prData.labels.map((l: { name: string }) => ({ name: l.name })) }),
     ...(prData.created_at !== undefined && { created_at: prData.created_at }),
   }
+
+  const plan = buildExecutionPlan({
+    owner, repo, prNumber: number, sha: pr.head.sha, config,
+    configPath: loadedConfigPath, explicitConfig: opts.config !== undefined,
+    actorIsApp, reviewerLogin, isFork: pr.head.repo?.full_name !== pr.base.repo.full_name,
+    steps: filteredSteps, dryRun: opts.dryRun,
+    allowFixLoop: !!opts.roundMode && allSteps.some(step => step.type === 'fix'),
+  })
+  const message = formatExecutionPlan(plan)
+  console.log(chalk.dim(message))
+  fileLog({ level: 'info', event: 'execution_plan', command: 'run', ...plan, message })
 
   const { sha } = prData.head
 

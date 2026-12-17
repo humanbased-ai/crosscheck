@@ -1,3 +1,4 @@
+import { buildExecutionPlan, formatExecutionPlan } from '../lib/execution-plan.js'
 import { execSync, spawn } from 'child_process'
 import type { ChildProcess } from 'child_process'
 import chalk from 'chalk'
@@ -20,7 +21,7 @@ import { closeSupersededAutoFixPRs } from '../github/superseded-fix-pr.js'
 import { detectOriginFull, assignReviewer } from '../github/detector.js'
 import {
   loadConfig,
-  getGithubToken,
+  requireGithubTokenSource,
   getWebhookSecret,
   resolveConfigPath,
   promptDeploymentMode,
@@ -241,8 +242,9 @@ export interface WatchOpts {
 
 export async function runWatch(opts: WatchOpts = {}) {
   const configPath = opts.config
-  let config = loadConfig(configPath)
-  let loadedConfigFingerprint = configFingerprint(resolveConfigPath(configPath))
+  let loadedConfigPath = resolveConfigPath(configPath)
+  let config = loadConfig(loadedConfigPath ?? undefined)
+  let loadedConfigFingerprint = configFingerprint(loadedConfigPath)
   // --port forces the webhook server port for this session only. Overriding
   // config.server.port here propagates to server.listen and both tunnels.
   if (opts.port !== undefined) {
@@ -262,8 +264,11 @@ export async function runWatch(opts: WatchOpts = {}) {
   })
 
   let token: string
+  let actorIsApp: boolean
   try {
-    token = getGithubToken()
+    const credential = requireGithubTokenSource()
+    token = credential.token
+    actorIsApp = credential.source === 'app'
   } catch (err) {
     logError({ command: 'watch', phase: 'auth' }, err)
     console.error(chalk.red(`✗ ${err instanceof Error ? err.message : String(err)}`))
@@ -395,6 +400,7 @@ export async function runWatch(opts: WatchOpts = {}) {
 
       // Smart-switch: when cross-vendor is degraded, override to single-vendor with the healthy vendor
       const ss = getSmartSwitch()
+      const planConfigPath = loadedConfigPath
       const modelSnapshot = await modelDiscovery.snapshot(config)
       const effectiveConfig = (config.mode === 'cross-vendor' && ss.active && ss.fallbackVendor)
         ? buildFallbackConfig(modelSnapshot, ss.fallbackVendor)
@@ -659,6 +665,15 @@ export async function runWatch(opts: WatchOpts = {}) {
 
         board.addPR(key, prNumber, `${owner}/${repoName}`, params.headRef, round)
         boardAdded = true
+        const plan = buildExecutionPlan({
+          owner, repo: repoName, prNumber, sha: params.headSha, config: effectiveConfig,
+          configPath: planConfigPath, explicitConfig: configPath !== undefined,
+          actorIsApp, reviewerLogin: authenticatedLogin, steps: workflowStepsForRun,
+          isFork: pr.head.repo?.full_name !== pr.base.repo.full_name,
+        })
+        const message = formatExecutionPlan(plan)
+        board.log(message)
+        fileLog({ level: 'info', event: 'execution_plan', command: 'watch', ...plan, message })
 
         // Only workflows that can write a verdict need an identity — the fix and
         // resolve paths never call notifyLinear.
@@ -1219,8 +1234,9 @@ export async function runWatch(opts: WatchOpts = {}) {
     selfLogin = detected.login
     // force=true only for --reconfigure; first-run preserves any manually-configured orgs/authors
     patchDeploymentConfig(cfgPath, effectiveDeployment, detected.login, detected.orgs, !!opts.reconfigure)
-    config = loadConfig(configPath)
-    loadedConfigFingerprint = configFingerprint(resolveConfigPath(configPath))
+    loadedConfigPath = resolveConfigPath(configPath)
+    config = loadConfig(loadedConfigPath ?? undefined)
+    loadedConfigFingerprint = configFingerprint(loadedConfigPath)
     // Re-apply the session port override — loadConfig re-read the file, dropping it.
     if (opts.port !== undefined) {
       config = { ...config, server: { ...config.server, port: opts.port } }

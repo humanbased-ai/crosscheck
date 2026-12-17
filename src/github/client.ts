@@ -10,6 +10,18 @@ export function createGithubClient(token: string) {
   return new Octokit({ auth: token })
 }
 
+// Display only. A name lookup must not hold up a review or be used for authorisation.
+export async function displayLogin(client: Octokit): Promise<string | null> {
+  try {
+    const { data } = await client.rest.users.getAuthenticated({
+      request: { signal: AbortSignal.timeout(3000), retries: 0 },
+    })
+    return data.login
+  } catch {
+    return null // An installation token may have no user identity.
+  }
+}
+
 async function readGithubErrorMessage(res: Response): Promise<string> {
   try {
     const body = await res.json() as { message?: unknown }

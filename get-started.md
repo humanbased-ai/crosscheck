@@ -407,6 +407,8 @@ If it doesn't appear, run `crosscheck status` to check auth and config, then che
 
 ## Commands
 
+Before starting work, `run`, `review` and `watch` show the PR and commit, selected configuration, GitHub review identity, steps and possible writes. The plan describes what the workflow permits. Conditions, the verdict and branch permissions determine what actually happens. When file logging is enabled, look for `execution_plan` with the full commit SHA. A dry run shows no writes.
+
 ### `crosscheck init`
 
 Checks your environment and writes a starter config file.

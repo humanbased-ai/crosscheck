@@ -1,16 +1,17 @@
+import { buildExecutionPlan, formatExecutionPlan } from '../lib/execution-plan.js'
 import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import chalk from 'chalk'
 import { execa } from 'execa'
 import ora from 'ora'
-import { createGithubClient, postReviewComment } from '../github/client.js'
+import { createGithubClient, displayLogin, postReviewComment } from '../github/client.js'
 import { detectOriginFull, assignReviewer, type PROrigin } from '../github/detector.js'
 import { runCodexReview } from '../reviewers/codex.js'
 import { runClaudeReview } from '../reviewers/claude.js'
 import { runOpenCodeReview } from '../reviewers/opencode.js'
 import { selectReviewModel } from '../lib/review-selection.js'
-import { loadConfig, getGithubToken, getLinearCredentials, resolveReviewerToken } from '../config/loader.js'
+import { loadConfig, resolveConfigPath, requireGithubTokenSource, getLinearCredentials, resolveReviewerToken } from '../config/loader.js'
 import { resolveLinearAuth, withWorker, isLinearConfigError, type ResolvedLinearAuth } from '../linear/identity.js'
 import { notifyLinear } from '../linear/notify.js'
 import { normalizeVendor, VENDOR_ALIAS_HINT, type Vendor } from '../lib/vendor.js'
@@ -42,13 +43,17 @@ function parsePRUrl(url: string): { owner: string; repo: string; number: number 
 }
 
 export async function runReview(prUrl: string, configPath?: string, forceReviewer?: string, force = false) {
-  const config = loadConfig(configPath)
+  const loadedConfigPath = resolveConfigPath(configPath)
+  const config = loadConfig(loadedConfigPath ?? undefined)
   initLogger(config.logs)
   fileLog({ level: 'info', event: 'session_start', command: 'review', pr_url: prUrl })
 
   let token: string
+  let actorIsApp: boolean
   try {
-    token = getGithubToken()
+    const credential = requireGithubTokenSource()
+    token = credential.token
+    actorIsApp = credential.source === 'app'
   } catch (err) {
     logError({ command: 'review', phase: 'auth' }, err)
     console.error(chalk.red(`✗ ${err instanceof Error ? err.message : String(err)}`))
@@ -81,7 +86,10 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
   }
 
   const spinner = ora(`Fetching PR #${number}...`).start()
-  const { data: pr } = await octokit.rest.pulls.get({ owner, repo, pull_number: number })
+  const [{ data: pr }, reviewerLogin] = await Promise.all([
+    octokit.rest.pulls.get({ owner, repo, pull_number: number }),
+    config.github.app.app_id === null && !actorIsApp ? displayLogin(octokit) : null,
+  ])
   const closedSkip = closedPRSkip(pr)
   if (closedSkip) {
     spinner.info(`PR #${number} is ${closedSkip.status} — nothing to do`)
@@ -149,6 +157,16 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
     }
     console.log(chalk.dim(`  PR origin: ${origin} (via ${method}) → assigned reviewer: ${reviewer}`))
   }
+
+  const plan = buildExecutionPlan({
+    owner, repo, prNumber: number, sha: pr.head.sha, config,
+    configPath: loadedConfigPath, explicitConfig: configPath !== undefined,
+    actorIsApp, reviewerLogin, isFork: pr.head.repo?.full_name !== pr.base.repo.full_name,
+    steps: [{ name: 'review', type: 'review' }],
+  })
+  const message = formatExecutionPlan(plan)
+  console.log(chalk.dim(message))
+  fileLog({ level: 'info', event: 'execution_plan', command: 'review', ...plan, message })
 
   // Deferred to here on purpose: after the closed-PR check and reviewer routing,
   // before the clone. Resolving earlier meant a closed PR — or one routing assigns
