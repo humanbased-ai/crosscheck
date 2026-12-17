@@ -37,6 +37,7 @@ import type { FixBranchPR } from '../lib/auto-fix-branch.js'
 import { prOpenToVerdictMs } from '../lib/adoption.js'
 import { buildAttributionFooter, buildFixAppliedCommentBody, buildFixFailedCommentBody, buildConflictResolvedCommentBody, buildRetriedReviewBanner } from '../lib/comment-bodies.js'
 import { linearWritePossible, loadWorkflow, loadHarnessSection, evaluateWhen, DEFAULT_REVIEW_INSTRUCTIONS, type StepResult, type WorkflowStep } from '../lib/workflow.js'
+import { reviewReceipt } from './run-outcome.js'
 import { prepareReviewPlan, finishReviewOrFallback, savePublishedReview, assertReviewFresh } from '../lib/review-memory.js'
 import type { PRPhase } from '../lib/board.js'
 import { isSubscriptionLimitError, isTransientVendorError, isVendorFailoverError } from '../lib/smart-switch.js'
@@ -1206,6 +1207,12 @@ export async function pushWithNonFastForwardHandling(params: {
 export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult> {
   const { owner, repoName, prNumber, pr, tmpDir, token, config, origin, log, onPhaseChange, trigger } = ctx
   const triggerField = trigger !== undefined ? { trigger } : {}
+  const repoUrl = `https://github.com/${owner}/${repoName}`
+  const prUrl = `${repoUrl}/pull/${prNumber}`
+  const commentLink = (id: number): string => `${prUrl}#issuecomment-${id}`
+  const reportPush = (sha: string, label: string): void => {
+    log(`Pushed ${label} · ${repoUrl}/commit/${sha}`)
+  }
   // Review output is posted by the reviewer identity — the app installation when
   // github.app is configured, the user token otherwise. Everything that acts on
   // the repo (clone, push, locks, statuses) keeps the actor token, so a bot can
@@ -1218,6 +1225,14 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       ? reviewerToken
       : (await resolveReviewerToken(config, { owner, repo: repoName })).token,
   )
+  const postCommitSummary = async (
+    octokit: Octokit, body: string, sha: string, event: 'fix_applied_comment_posted' | 'conflict_resolved_comment_posted',
+  ): Promise<void> => {
+    const { data } = await octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
+    const url = commentLink(data.id)
+    log(`Commit comment · ${url}`)
+    fileLog({ level: 'info', event, repo: `${owner}/${repoName}`, pr: prNumber, sha, url })
+  }
   // The author's declaration lives in the PR body. Parsing it once here means
   // every card this run posts names the same author, model and effort.
   const authorAttribution = parseAuthorAttribution(pr.body ?? '')
@@ -1582,7 +1597,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       }
       if (structured?.fallbackReason) {
         fileLog({ level: 'warn', event: 'structured_review_fallback', repo: `${owner}/${repoName}`, pr: prNumber, reviewer, ...stepIdentity, reason: structured.fallbackReason })
-        log(chalk.yellow(`  structured review unusable (${structured.fallbackReason}) — posting raw output without a verdict`))
+        log(chalk.yellow(`  structured review unusable (${structured.fallbackReason}) — no valid verdict`))
       }
       const parsed = parseVerdict(rawReview)
       const { clean } = parsed
@@ -1629,7 +1644,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       // reviewer ran). Omitted rather than guessed when the PR event carried no
       // created_at, so the metric never mixes real latencies with invented ones.
       const openToVerdictMs = prOpenToVerdictMs(pr.created_at, verdict)
-      fileLog({ level: 'info', event: 'review_complete', repo: `${owner}/${repoName}`, pr: prNumber, reviewer, model, ...stepIdentity, verdict, duration_ms: Date.now() - stepStart, ...(openToVerdictMs !== undefined && { open_to_verdict_ms: openToVerdictMs }), tokens_used: tokensUsed, skills_activated: activatedSkills.map(skill => skill.name), ...(inputTokens !== undefined && { input_tokens: inputTokens }), ...(outputTokens !== undefined && { output_tokens: outputTokens }), ...(ctx.round !== undefined && { round: ctx.round }), ...(ctx.roundMode && { mode: ctx.roundMode }), ...triggerField })
+      fileLog({ level: 'info', event: 'review_complete', dry_run: !!ctx.dryRun, repo: `${owner}/${repoName}`, pr: prNumber, reviewer, model, ...stepIdentity, verdict, duration_ms: Date.now() - stepStart, ...(openToVerdictMs !== undefined && { open_to_verdict_ms: openToVerdictMs }), tokens_used: tokensUsed, skills_activated: activatedSkills.map(skill => skill.name), ...(inputTokens !== undefined && { input_tokens: inputTokens }), ...(outputTokens !== undefined && { output_tokens: outputTokens }), ...(ctx.round !== undefined && { round: ctx.round }), ...(ctx.roundMode && { mode: ctx.roundMode }), ...triggerField })
 
       // Recheck verdict is stored separately to preserve the original review's commentCount on the board
       const phaseUpdate: PRPhaseData = isRecheck
@@ -1637,6 +1652,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         : { verdict, commentCount, phase: donePhase, crTokens: tokensUsed, crReviewer: reviewer, qualityTier: quality.tier }
 
       if (ctx.dryRun) {
+        log(`Dry run · ${pr.head.sha.slice(0, 12)} · ${verdict ?? 'no valid verdict in reviewer output'} · local only`)
         onPhaseChange('dry-run — comment not posted', phaseUpdate)
         log(chalk.dim(`\n--- dry-run: comment that would be posted ---\n${commentBody}\n--- end ---`))
         results[step.name] = { verdict, commentBody, tokens_used: tokensUsed, input_tokens: inputTokens, output_tokens: outputTokens, vendor: reviewer, model }
@@ -1713,8 +1729,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             fileLog({ level: 'warn', event: 'review_memory_save_failed', repo: `${owner}/${repoName}`, pr: prNumber, error: err instanceof Error ? err.message : String(err) })
           }
         }
-        const commentUrl = `github.com/${owner}/${repoName}/pull/${prNumber}`
-        fileLog({ level: 'info', event: 'comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, url: `https://${commentUrl}` })
+        const commentUrl = commentLink(commentId)
+        log(reviewReceipt(annotationSha, commentUrl, verdict, isRecheck))
+        fileLog({ level: 'info', event: 'comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, sha: annotationSha, url: commentUrl })
 
         // A posted verdict that blocks the merge is the product's whole reason to
         // exist, so it gets its own event rather than being re-derived downstream.
@@ -1737,7 +1754,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             const linearResult = await notifyLinear({
               auth: stepAuth,
               config: config.linear,
-              pr: { branch: pr.head.ref, title: pr.title, body: pr.body ?? '', url: `https://${commentUrl}`, sha: annotationSha },
+              pr: { branch: pr.head.ref, title: pr.title, body: pr.body ?? '', url: prUrl, sha: annotationSha },
               verdict: verdict ?? null,
               reviewer,
               origin,
@@ -1987,7 +2004,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         if (isRetryableFixError(fixErr)) {
           try {
             const octokit = await reviewOctokit()
-            await octokit.rest.issues.createComment({
+            const { data } = await octokit.rest.issues.createComment({
               owner, repo: repoName, issue_number: prNumber,
               body: buildFixFailedCommentBody({
                 prUrl: pr.html_url,
@@ -1998,7 +2015,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
                 skills: activatedSkills,
               }),
             })
-            fileLog({ level: 'info', event: 'fix_failed_comment_posted', repo: `${owner}/${repoName}`, pr: prNumber })
+            const url = commentLink(data.id)
+            log(chalk.yellow(`⚠  Fix failed · ${url}`))
+            fileLog({ level: 'info', event: 'fix_failed_comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, url })
           } catch { /* best-effort notification */ }
         }
         // The review was already posted — treat fix failure as a skipped step so the
@@ -2024,7 +2043,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       const deliveryMode = config.post_review.auto_fix.delivery.mode
       const landing = resolveFixLanding(deliveryMode)
 
-      const postSuggestion = async (diffArgs: string[], explanation?: string): Promise<void> => {
+      const postSuggestion = async (base: 'HEAD' | 'HEAD~1', explanation?: string): Promise<void> => {
+        const baseSha = execFileSync('git', ['rev-parse', base], { cwd: tmpDir, encoding: 'utf8' }).trim()
+        const diffArgs = base === 'HEAD' ? ['--cached', baseSha] : [baseSha, 'HEAD']
         const patch = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', ...diffArgs], {
           cwd: tmpDir, encoding: 'utf8',
         })
@@ -2041,16 +2062,17 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           '',
           fixAttributionFooter('Suggested'),
         ].join('\n')
-        await (await reviewOctokit()).rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
+        const { data } = await (await reviewOctokit()).rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
+        const url = commentLink(data.id)
         fixSuggested = true
-        log(chalk.dim('  Suggested fixes posted. Waiting for a new commit before rechecking.'))
+        log(`Suggested patch · ${baseSha.slice(0, 12)} · PR branch unchanged · ${url}`)
         onPhaseChange('fix suggested', { fixCount: 0, phase: 'fixed', fixTokens: fixTokensUsed })
         fileLog({
-          level: 'info', event: 'fix_suggested', repo: `${owner}/${repoName}`, pr: prNumber,
+          level: 'info', event: 'fix_suggested', sha: baseSha, url, repo: `${owner}/${repoName}`, pr: prNumber,
           vendor: activeVendor, suggested_count: appliedCount, delivery: 'comment', tokens_used: fixTokensUsed,
           skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField,
         })
-        results[step.name] = { tokens_used: fixTokensUsed, vendor: activeVendor }
+        results[step.name] = { tokens_used: fixTokensUsed, vendor: activeVendor, commentUrl: url }
       }
 
       if (landing === 'branch') {
@@ -2092,7 +2114,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             fileLog({ level: 'warn', event: 'remote_lock_refresh_failed', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha, error: err instanceof Error ? err.message : String(err) })
           }
         }
-        onPhaseChange('fixed ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
+        reportPush(newSha, 'fix')
+        onPhaseChange('fix pushed', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
         fileLog({ level: 'info', event: 'fix_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor: activeVendor, applied_count: appliedCount, sha: newSha, delivery: 'commit', tokens_used: fixTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField })
 
         // Post a summary comment so the silent commit push is visible on the timeline
@@ -2110,9 +2133,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             author: authorAttribution ?? undefined,
             skills: activatedSkills,
           })
-          await octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
-          fileLog({ level: 'info', event: 'fix_applied_comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha })
+          await postCommitSummary(octokit, body, newSha, 'fix_applied_comment_posted')
         } catch (err) {
+          log(chalk.yellow('⚠  Commit pushed, but the summary comment could not be posted.'))
           fileLog({ level: 'warn', event: 'fix_applied_comment_failed', repo: `${owner}/${repoName}`, pr: prNumber, error: err instanceof Error ? err.message : String(err) })
         }
 
@@ -2169,7 +2192,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
               fileLog({ level: 'warn', event: 'remote_lock_refresh_failed', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha, error: err instanceof Error ? err.message : String(err) })
             }
           }
-          onPhaseChange('fixed ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
+          reportPush(newSha, 'fix')
+          onPhaseChange('fix pushed', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
           fileLog({ level: 'info', event: 'fix_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor: activeVendor, applied_count: appliedCount, sha: newSha, delivery: 'commit', tokens_used: fixTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField })
           try {
             const octokit = await reviewOctokit()
@@ -2184,9 +2208,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
               author: authorAttribution ?? undefined,
               skills: activatedSkills,
             })
-            await octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
-            fileLog({ level: 'info', event: 'fix_applied_comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha })
+            await postCommitSummary(octokit, body, newSha, 'fix_applied_comment_posted')
           } catch (err) {
+            log(chalk.yellow('⚠  Commit pushed, but the summary comment could not be posted.'))
             fileLog({ level: 'warn', event: 'fix_applied_comment_failed', repo: `${owner}/${repoName}`, pr: prNumber, error: err instanceof Error ? err.message : String(err) })
           }
           results[step.name] = { applied_count: appliedCount, tokens_used: fixTokensUsed, vendor: activeVendor }
@@ -2212,7 +2236,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           const deliverFixAsComment = async (outcome: { event: string; reason: string; branch: string; notice: string; explanation: string }) => {
             fileLog({ level: 'warn', event: outcome.event, repo: `${owner}/${repoName}`, pr: prNumber, branch: outcome.branch, reason: outcome.reason })
             log(chalk.yellow(`⚠  ${outcome.notice}`))
-            await postSuggestion(['HEAD~1', 'HEAD'], outcome.explanation)
+            await postSuggestion('HEAD~1', outcome.explanation)
             restorePRHeadInClone()
           }
 
@@ -2390,7 +2414,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
               })
             } catch { /* label may not exist in this repo — skip */ }
           }
-          onPhaseChange('fixed ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
+          reportPush(newSha, 'fix to a separate branch')
+          log(`Fix PR · ${repoUrl}/pull/${fixPrNumber} · original PR branch unchanged`)
+          onPhaseChange('fix PR updated', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
           fileLog({ level: 'info', event: 'fix_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor: activeVendor, applied_count: appliedCount, sha: newSha, delivery: 'pull_request', fix_pr: fixPrNumber, tokens_used: fixTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField })
           results[step.name] = { applied_count: appliedCount, tokens_used: fixTokensUsed, vendor: activeVendor }
         }
@@ -2398,7 +2424,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       } else {
         // Stage in the disposable clone so the patch includes added files too.
         runGitWithoutHooks(tmpDir, ['add', '-A'])
-        await postSuggestion(['--cached', 'HEAD'])
+        await postSuggestion('HEAD')
       }
 
     } else if (effectiveType === 'conflict-resolve') {
@@ -2594,7 +2620,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       } catch (err) {
         fileLog({ level: 'warn', event: 'remote_lock_refresh_failed', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha, error: err instanceof Error ? err.message : String(err) })
       }
-      onPhaseChange('conflicts resolved ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: resolveTokensUsed })
+      reportPush(newSha, 'conflict resolution')
+      onPhaseChange('conflict resolution pushed', { fixCount: appliedCount, phase: 'fixed', fixTokens: resolveTokensUsed })
       fileLog({ level: 'info', event: 'conflict_resolve_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor, conflicts_resolved: conflictedFiles.length, sha: newSha, tokens_used: resolveTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - conflictResolveStepStart, ...triggerField })
 
       // Post a summary comment so the silent merge-commit push is visible on the
@@ -2613,9 +2640,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           skills: activatedSkills,
           vendor,
         })
-        await octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
-        fileLog({ level: 'info', event: 'conflict_resolved_comment_posted', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha })
+        await postCommitSummary(octokit, body, newSha, 'conflict_resolved_comment_posted')
       } catch (err) {
+        log(chalk.yellow('⚠  Commit pushed, but the summary comment could not be posted.'))
         fileLog({ level: 'warn', event: 'conflict_resolved_comment_failed', repo: `${owner}/${repoName}`, pr: prNumber, error: err instanceof Error ? err.message : String(err) })
       }
 

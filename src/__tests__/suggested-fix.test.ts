@@ -40,6 +40,7 @@ describe('suggested fixes', () => {
   const git = (...args: string[]) => execFileSync('git', args, { cwd: tmpDir, encoding: 'utf8' }).trim()
   beforeEach(() => {
     vi.clearAllMocks()
+    createComment.mockResolvedValue({ data: { id: 101 } })
     tmpDir = mkdtempSync(join(tmpdir(), 'ck-suggest-'))
     git('init', '-b', 'feature')
     git('config', 'user.name', 'Reviewer')
@@ -49,7 +50,7 @@ describe('suggested fixes', () => {
   })
   afterEach(() => rmSync(tmpDir, { recursive: true, force: true }))
 
-  function context(mode: 'comment' | 'pull_request'): WorkflowContext {
+  function context(mode: 'comment' | 'pull_request' | 'commit'): WorkflowContext {
     const repo = { full_name: 'acme/widget' }
     return {
       owner: 'acme', repoName: 'widget', prNumber: 7,
@@ -87,6 +88,8 @@ describe('suggested fixes', () => {
       body: expect.stringMatching(/new file mode[\s\S]*b\/helper\.ts[\s\S]*\+export const helper = true/),
     }))
     expect(result.fixSuggested).toBe(true)
+    expect(ctx.log).toHaveBeenCalledWith(expect.stringMatching(/Suggested patch.*branch unchanged.*pull\/7#issuecomment-101/))
+    expect(ctx.log).not.toHaveBeenCalledWith(expect.stringMatching(/Pushed fix/))
     expect(result.fixAppliedCount).toBeUndefined()
     expect(result.verdict).toBeNull()
     expect(runCodexReview).not.toHaveBeenCalled()
@@ -107,11 +110,40 @@ describe('suggested fixes', () => {
     })
     const result = await runWorkflow(ctx)
     expect(result.verdict).toBe('BLOCK')
+    expect(ctx.log).toHaveBeenCalledWith(expect.stringContaining(`Review posted · ${ctx.pr.head.sha.slice(0, 12)} · BLOCK · ${ctx.pr.html_url}#issuecomment-100`))
     expect(result.fixSuggested).toBe(true)
     expect(postReviewComment).toHaveBeenCalledTimes(1)
     expect(runCodexReview).toHaveBeenCalledTimes(1)
     expect(createComment).toHaveBeenCalledTimes(1)
     expect(git('rev-parse', 'HEAD')).toBe(ctx.pr.head.sha)
+  })
+
+  it('keeps a dry-run approval local and identifies the commit', async () => {
+    const ctx = context('comment')
+    ctx.dryRun = true
+    ctx.steps = [{ name: 'review', type: 'review', reviewer: 'codex', max_rounds: 1 }]
+    vi.mocked(runCodexReview).mockResolvedValueOnce({ review: 'Looks good.\nVERDICT: APPROVE', model: 'default' })
+    await runWorkflow(ctx)
+    expect(ctx.log).toHaveBeenCalledWith(expect.stringContaining(`Dry run · ${ctx.pr.head.sha.slice(0, 12)} · APPROVE · local only`))
+    expect(postReviewComment).not.toHaveBeenCalled()
+    expect(createComment).not.toHaveBeenCalled()
+  })
+
+  it('links the pushed commit and the published card separately', async () => {
+    const ctx = context('commit')
+    ctx.steps = ctx.steps?.slice(0, 1)
+    const remote = join(tmpDir, '.git', 'fixture.git')
+    git('init', '--bare', remote)
+    git('remote', 'add', 'origin', remote)
+    vi.mocked(runCodexFixStep).mockImplementationOnce(async () => {
+      writeFileSync(join(tmpDir, 'helper.ts'), 'export const helper = true\n')
+      return { appliedCount: 1, effort: 'medium', changedFiles: ['helper.ts'] }
+    })
+    const result = await runWorkflow(ctx)
+    const sha = git('--git-dir', remote, 'rev-parse', 'feature')
+    expect(result.fixAppliedCount).toBe(1)
+    expect(ctx.log).toHaveBeenCalledWith(`Pushed fix · https://github.com/acme/widget/commit/${sha}`)
+    expect(ctx.log).toHaveBeenCalledWith(`Commit comment · ${ctx.pr.html_url}#issuecomment-101`)
   })
 
   it.each(['error', 'noop'])('refuses to review partial edits after a fixer %s', async outcome => {

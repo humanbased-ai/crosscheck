@@ -24,6 +24,7 @@ import { closedPRSkip } from '../lib/pr-state.js'
 import { resolveCliInvocation } from '../lib/cli-invocation.js'
 import { executeMultiPR, resolveRunConcurrency, printMultiPRSummary, concurrencyError, aggregateExitCode, type ConcurrencyOpts } from '../lib/multi-run.js'
 import { formatVerdict, type Verdict } from '../lib/verdict.js'
+import { completionLine } from '../lib/run-outcome.js'
 import { buildNoVerdictReport, renderNoVerdictReport, selectStandingVerdict, type JudgedRecordShape } from '../lib/no-verdict.js'
 import { clonePRForReview, runGitWithoutHooks, BaseRefUnavailableError } from '../lib/clone.js'
 import { acquirePRLock, releasePRLock } from '../lib/pr-lock.js'
@@ -863,6 +864,7 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
           accumulatedStepOutcomes = mergeStepOutcomes(accumulatedStepOutcomes, workflowResult.stepOutcomes)
 
           if (acquiredLoopLock) await releaseRememberedLoopLock(loopSha, 'success')
+          if (workflowResult.fixSuggested) break
 
           // Fix step was structurally skipped — head won't advance so looping cannot make progress.
           // Transient errors (fix_error, vendor_limit) are retried on the next round up to 3 times;
@@ -970,6 +972,7 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
             hasRechecked = true
 
             if (acquiredLoopLock) await releaseRememberedLoopLock(loopSha, 'success')
+            if (workflowResult.fixSuggested) break
 
             if (fixAppliedCount === undefined) {
               fileLog({ level: 'info', event: 'step_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'no_fix_step', round: loopRound })
@@ -981,14 +984,9 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
       }
 
       activeSpinner.stop()
-      // Every run that ends without a verdict gets the same report, whatever the
-      // steps did. Keying on the steps instead — "nothing ran", as this did
-      // before — only moves the blind spot: PR #2548 ran its fix step, applied
-      // nothing, had recheck gated out by `fix.applied_count > 0`, and printed a
-      // bare `verdict —` under a green checkmark. So did a review that ran at
-      // full price and emitted no parseable VERDICT: line. What makes a verdict
-      // missing is what became of the steps that produce one.
-      if (verdict === null) {
+      // Comment delivery has its own next action. Do not recommend rechecking
+      // the same commit before the author applies that patch.
+      if (verdict === null && !workflowResult.fixSuggested) {
         // Both claims the report makes about the PR — what verdict stands, and
         // whether it covers HEAD — are claims about now, so both are read now.
         const standingNow = await standingVerdictForReport(
@@ -1031,16 +1029,11 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
             skipped: accumulatedStepOutcomes.skipped,
           }),
         })
-        // Exit code is unchanged: a run with no verdict is a legitimate outcome,
-        // not a failure, and the exit codes are part of the CLI contract. The
-        // marker is the signal — ⚠ only when a verdict was actually in reach.
-        console.log(report.expected
-          ? chalk.green(`\n✓ Workflow complete — ${prUrl}\n`)
-          : chalk.yellow(`\n⚠  Workflow complete, no verdict — ${prUrl}\n`))
-      } else {
-        console.log(`\n  ${formatVerdict(verdict as Verdict | null)}`)
-        console.log(chalk.green(`\n✓ Workflow complete — ${prUrl}\n`))
+      } else if (verdict && !opts.dryRun) {
+        console.log(`\n  ${formatVerdict(verdict as Verdict)}`)
       }
+      const completion = completionLine({ prUrl, verdict, dryRun: opts.dryRun, fixSuggested: workflowResult.fixSuggested })
+      console.log(`\n${completion}\n`)
     } catch (err: unknown) {
       workflowError = err
       logError({ repo: `${owner}/${repo}`, pr: number, phase: 'run' }, err)
