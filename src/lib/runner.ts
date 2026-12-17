@@ -1122,12 +1122,17 @@ export async function pushWithNonFastForwardHandling(params: {
   owner: string
   repoName: string
   prNumber: number
-}): Promise<void> {
+}): Promise<string> {
   const { tmpDir, branch, token, log, fileLog, owner, repoName, prNumber } = params
   const env = { ...process.env, GITHUB_TOKEN: token, GH_TOKEN: token, ...gitCredentialEnv(token) }
-  
+  // A successful rebase rewrites the commit. Return the SHA of the successful
+  // attempt so statuses, deduplication and the fix card refer to the same head.
+  const head = (): string => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpDir, env, encoding: 'utf8' }).trim()
+  const fixCommitSha = head()
+
   try {
     runGitWithoutHooks(tmpDir, ['push', 'origin', `HEAD:${branch}`], env)
+    return fixCommitSha
   } catch (pushErr: unknown) {
     const pushMsg = pushErr instanceof Error ? pushErr.message : String(pushErr)
     
@@ -1141,9 +1146,6 @@ export async function pushWithNonFastForwardHandling(params: {
         branch,
       })
       log(chalk.yellow(`⚠  push rejected (non-fast-forward) — fetching latest and rebasing...`))
-      
-      // Capture the original HEAD (the fix commit) before attempting to rebase
-      const fixCommitSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpDir, env, encoding: 'utf8', stdio: 'pipe' }).trim()
       
       try {
         // Fetch the latest state of the branch
@@ -1167,7 +1169,7 @@ export async function pushWithNonFastForwardHandling(params: {
           throw rebaseConflictErr
         }
         
-        // Retry the push
+        const rebasedSha = head()
         runGitWithoutHooks(tmpDir, ['push', 'origin', `HEAD:${branch}`], env)
         fileLog({
           level: 'info',
@@ -1176,7 +1178,7 @@ export async function pushWithNonFastForwardHandling(params: {
           pr: prNumber,
           branch,
         })
-        return
+        return rebasedSha
       } catch (rebaseErr: unknown) {
         // Rebase failed — log and re-throw the original error
         const rebaseMsg = rebaseErr instanceof Error ? rebaseErr.message : String(rebaseErr)
@@ -2017,8 +2019,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           '-m',
           buildCommitTrailers({ reviewer: activeVendor, model: fixModel, step: 'fix', service: 'crosscheck' }),
         ])
-        const newSha = execSync('git rev-parse HEAD', { cwd: tmpDir, encoding: 'utf8' }).trim()
-        await pushWithNonFastForwardHandling({
+        const newSha = await pushWithNonFastForwardHandling({
           tmpDir,
           branch: pr.head.ref,
           token,
@@ -2088,11 +2089,10 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           '-m',
           buildCommitTrailers({ reviewer: activeVendor, model: fixModel, step: 'fix', service: 'crosscheck' }),
         ])
-        const newSha = execSync('git rev-parse HEAD', { cwd: tmpDir, encoding: 'utf8' }).trim()
-
+        let newSha: string
         let landedOnBranch = false
         try {
-          await pushWithNonFastForwardHandling({
+          newSha = await pushWithNonFastForwardHandling({
             tmpDir,
             branch: pr.head.ref,
             token,
@@ -2104,11 +2104,12 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           })
           landedOnBranch = true
         } catch (pushErr: unknown) {
+          newSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmpDir, encoding: 'utf8' }).trim()
           fileLog({ level: 'warn', event: 'fix_branch_push_fell_back', repo: `${owner}/${repoName}`, pr: prNumber, sha: newSha, branch: pr.head.ref, error: pushErr instanceof Error ? pushErr.message.slice(0, 500) : String(pushErr), fallback: 'pull_request' })
         }
-        ctx.crosscheckShas.add(newSha)
 
         if (landedOnBranch) {
+          ctx.crosscheckShas.add(newSha)
           // Fix landed on the PR branch — mirror `commit` delivery exactly: set the
           // pending status the following recheck releases, and post the fix-applied
           // comment so the push is visible on the PR timeline.
@@ -2357,6 +2358,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             }
             fixPrNumber = fixPr.number
           }
+          ctx.crosscheckShas.add(newSha)
           if (config.post_review.auto_fix.delivery.label) {
             try {
               await octokit.rest.issues.addLabels({
@@ -2553,8 +2555,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         '-m',
         buildCommitTrailers({ reviewer: vendor, model: conflictResolveModel ?? 'default', step: 'conflict-resolve', service: 'crosscheck' }),
       ])
-      const newSha = execSync('git rev-parse HEAD', { cwd: tmpDir, encoding: 'utf8' }).trim()
-      await pushWithNonFastForwardHandling({
+      const newSha = await pushWithNonFastForwardHandling({
         tmpDir,
         branch: pr.head.ref,
         token,
