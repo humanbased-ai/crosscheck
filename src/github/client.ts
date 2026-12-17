@@ -1,6 +1,6 @@
 import { Octokit } from 'octokit'
 import { createHmac, createSign, timingSafeEqual } from 'crypto'
-import { buildAnnotation, parseAnnotation, parseAnnotationFields, shaCovers, type CrosscheckStepType } from '../lib/annotation.js'
+import { buildAnnotation, legacyReviewText, parseAnnotation, parseAnnotationFields, shaCovers, type CrosscheckStepType } from '../lib/annotation.js'
 import { modelDisplayName } from '../lib/review-models.js'
 import { buildAttributionFooter, renderAuthorLine } from '../lib/comment-bodies.js'
 import type { SkillMetadata } from '../skills/broker.js'
@@ -1287,7 +1287,7 @@ export function isFreshReviewComment(body: string): boolean {
     return false
   }
   // No annotation (or pre-type fallthrough): use header + recheck-prefix heuristic.
-  return body.includes('### Code Review by') && !body.startsWith('> Recheck of')
+  return legacyReviewText(body) !== null
 }
 
 // Returns the GitHub comment ID of the most recent crosscheck REVIEW comment.

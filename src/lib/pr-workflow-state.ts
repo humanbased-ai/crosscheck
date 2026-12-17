@@ -1,4 +1,4 @@
-import { parseAnnotation, parseAnnotationFields, shaCovers } from './annotation.js'
+import { legacyReviewText, parseAnnotation, parseAnnotationFields, shaCovers } from './annotation.js'
 import { evaluateWhen, DEFAULT_RECHECK_INSTRUCTIONS, type WorkflowStep } from './workflow.js'
 import type { StepResult } from './workflow.js'
 import { parseVerdict } from './verdict.js'
@@ -91,8 +91,9 @@ export function commentToRecord(comment: { id: number; body: string; created_at:
 
   if (!fields) {
     // No annotation at all — detect legacy review comments by header pattern
-    if (comment.body.includes('### Code Review by') && !comment.body.startsWith('> Recheck of')) {
-      const { verdict } = parseVerdict(comment.body)
+    const text = legacyReviewText(comment.body)
+    if (text !== null) {
+      const { verdict } = parseVerdict(text)
       return {
         type: 'review',
         ...(verdict !== null && { verdict }),

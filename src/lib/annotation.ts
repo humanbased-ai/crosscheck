@@ -90,16 +90,9 @@ export function parseAnnotationFields(body: string): ReadonlyMap<string, string>
   return parseAnnotationFieldsFenced(body)
 }
 
-// Like parseAnnotationFields but skips annotations inside fenced code blocks
-// (``` or ~~~). Prevents annotations in examples from being misread as the
-// authoritative crosscheck marker for a comment.
-//
-// Bareword tokens (e.g. `fix_applied`, `conflict_resolved`) that have no `=`
-// are stored in the returned map under the key '__marker__' so callers can
-// detect them without special-casing the loop.
-export function parseAnnotationFieldsFenced(body: string): ReadonlyMap<string, string> | null {
+// Modern markers and legacy review text must agree about code examples.
+function* reviewLines(body: string): Generator<string> {
   let fence: string | undefined
-  let lastMatch: string | null = null
   for (const line of body.split('\n')) {
     // A closing fence uses the opening character at least as many times,
     // with no info string. Shorter fences can appear inside examples.
@@ -112,6 +105,26 @@ export function parseAnnotationFieldsFenced(body: string): ReadonlyMap<string, s
       if (marker[1][0] !== '`' || !marker[2].includes('`')) fence = marker[1]
       continue
     }
+    if (!/^(?: {4}| {0,3}[\t>])/.test(line)) yield line
+  }
+}
+
+export function legacyReviewText(body: string): string | null {
+  if (!body.includes('### Code Review by') || body.trimStart().startsWith('> Recheck of')) return null
+  const text = [...reviewLines(body)].join('\n')
+  return /^ {0,3}### Code Review by\b/m.test(text) ? text : null
+}
+
+// Like parseAnnotationFields but skips annotations inside fenced code blocks
+// (``` or ~~~). Prevents annotations in examples from being misread as the
+// authoritative crosscheck marker for a comment.
+//
+// Bareword tokens (e.g. `fix_applied`, `conflict_resolved`) that have no `=`
+// are stored in the returned map under the key '__marker__' so callers can
+// detect them without special-casing the loop.
+export function parseAnnotationFieldsFenced(body: string): ReadonlyMap<string, string> | null {
+  let lastMatch: string | null = null
+  for (const line of reviewLines(body)) {
     const match = line.match(/^ {0,3}<!--\s*crosscheck:\s*([^>]*)-->/)
     if (match) lastMatch = match[1]
   }
