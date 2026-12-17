@@ -12,7 +12,7 @@ import { classifyError, logError } from '../lib/logger.js'
 import type { ErrorCategory } from '../lib/logger.js'
 import { hintForError } from '../lib/remediation.js'
 import { pickPRs } from '../lib/pr-picker.js'
-import type { ScanPRStatus as PRStatus, ScanResult } from '../lib/pr-status.js'
+import { hasSupersededReview, isPublishedReview, type ScanPRStatus as PRStatus, type ScanResult } from '../lib/pr-status.js'
 import { handleScanError, loadScanResult } from './scan.js'
 import { shaCovers } from '../lib/pr-workflow-state.js'
 import { PRBoard } from '../lib/board.js'
@@ -211,7 +211,8 @@ export function buildPreflightPlan(
       }
     }
 
-    if (pr.nextAction === 'fix' && fork) {
+    // A fork can still receive a review when the finding predates HEAD.
+    if (pr.nextAction === 'fix' && fork && !hasSupersededReview(pr)) {
       return {
         pr,
         action: 'skip',
@@ -524,7 +525,8 @@ export function buildKickassRunArgs(
   // latest annotation covers an older SHA (no_usable_review_comment), we must
   // force --steps review so run.ts doesn't re-detect from live history and choose
   // the stale review's fix step, applying fixes to the unreviewed new diff.
-  if (item.action === 'review' && item.explanation === 'no_usable_review_comment') {
+  const reviewOnly = item.action === 'review' && item.explanation === 'no_usable_review_comment'
+  if (reviewOnly) {
     args.push('--steps', 'review')
   }
   // A resolve dispatch is one step only. Live detection would agree (a conflicted PR
@@ -535,11 +537,11 @@ export function buildKickassRunArgs(
     args.push('--steps', 'conflict-resolve')
   }
   args.push('--expected-head-sha', item.pr.headSha)
-  if (item.action !== 'fix' && item.action !== 'resolve') {
+  if (!reviewOnly && item.action !== 'fix' && item.action !== 'resolve') {
     if (roundMode === 'crazy') args.push('--crazy')
     else if (roundMode === 'halfcrazy') args.push('--half-crazy')
   } else if (roundMode) {
-    // fix and resolve legs don't loop, but still need the no-timeout constraint lifted
+    // A single-step dispatch keeps the timeout override without starting a loop.
     args.push('--no-timeout')
   }
   // forward user-specified --timeout for runs that aren't already in a round mode
@@ -699,7 +701,7 @@ function groupPreflight(plan: PreflightItem[]): Array<[string, PreflightItem[]]>
 
 function hasUsableCurrentHeadReview(pr: PRStatus): boolean {
   const annotation = pr.latestAnnotation
-  if (!annotation || annotation.type !== 'review') return false
+  if (!annotation || !isPublishedReview(annotation)) return false
   return shaCovers(annotation.sha, pr.headSha)
 }
 

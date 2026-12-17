@@ -142,6 +142,27 @@ describe('crosscheck annotation contract', () => {
     expect(parseAnnotation(body)?.verdict).toBe('APPROVE')
   })
 
+  it.each([
+    ['~~~~markdown', '~~~'],
+    ['~~~~markdown', '~~~~ trailing words'],
+    ['~~~', '```'],
+    ['````', '```'],
+    ['```ts', '    ```'],
+  ])('ignores an example after %s followed by %s', (open, inner) => {
+    const block = '<!-- crosscheck: origin=human reviewer=codex type=review verdict=BLOCK -->'
+    const example = block.replace('BLOCK', 'APPROVE')
+    const fence = [open, inner, example, open[0].repeat(5)].join('\n')
+    expect(parseAnnotation(fence)).toBeNull()
+    expect(parseAnnotation(block + '\n' + fence)?.verdict).toBe('BLOCK')
+    expect(parseAnnotation(fence + '\n' + block)?.verdict).toBe('BLOCK')
+  })
+
+  it('ignores indented code examples and unterminated fences', () => {
+    const example = '<!-- crosscheck: fix_applied -->'
+    expect(parseAnnotationFieldsFenced('    ' + example)).toBeNull()
+    expect(parseAnnotationFieldsFenced('~~~\n' + example)).toBeNull()
+  })
+
   it('exposes bare summary markers through the fenced field parser', () => {
     const fields = parseAnnotationFieldsFenced('<!-- crosscheck: fix_applied -->')
 

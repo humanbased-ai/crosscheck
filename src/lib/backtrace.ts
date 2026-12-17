@@ -1,5 +1,6 @@
 import type { Config } from '../config/schema.js'
 import { isAuthorAllowed } from './filter.js'
+import { logError } from './logger.js'
 import {
   listCommitStatuses,
   listOpenPRs,
@@ -123,10 +124,8 @@ export async function buildScopesFromConfig(
   return scopes
 }
 
-// Scan all open PRs in the given scopes and return those that have never
-// received a [crosscheck] review comment and pass the allowed_authors filter.
-// Results are sorted oldest-first. API errors for individual PRs or repos
-// are silently skipped so one bad repo never blocks the rest.
+// Scan allowed open PRs for unreviewed heads, oldest first. Defer a PR when
+// its history is unreadable so an API failure cannot trigger duplicate work.
 export async function scanUnreviewedPRs(
   scopes: BacktraceScope[],
   config: Config,
@@ -159,12 +158,14 @@ export async function scanUnreviewedPRs(
         return
       }
       try {
-        if (await prHasCrossCheckComment(pr.owner, pr.repo, pr.number, token)) {
+        if (await prHasCrossCheckComment(pr.owner, pr.repo, pr.number, token, pr.headSha)) {
           result.alreadyReviewed++
         } else {
           result.queued.push(pr)
         }
-      } catch { /* skip PR on API error */ }
+      } catch (err: unknown) {
+        logError({ event: 'backtrace_history_unavailable', repo: `${pr.owner}/${pr.repo}`, pr: pr.number }, err)
+      }
     })
   )
 

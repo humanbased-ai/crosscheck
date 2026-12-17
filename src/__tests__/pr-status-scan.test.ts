@@ -141,4 +141,31 @@ describe('scanOpenPRStatuses', () => {
     expect(result.prs[0].nextAction).toBeNull()
     expect(result.summary.actionable).toBe(0)
   })
+
+  it.each([
+    ['BLOCK', false],
+    ['NEEDS_WORK', false],
+    ['BLOCK', true],
+  ] as const)('queues a new HEAD after %s in a review-only repo (fix card: %s)', async (verdict, withCard) => {
+    const headSha = 'd'.repeat(40)
+    mockListOpenPRs.mockResolvedValue([{ ...openPR(1), headSha, headRepo: 'acme/web-reviewonly' }])
+    mockListIssueComments.mockResolvedValue([{
+      body: `<!-- crosscheck: origin=claude reviewer=codex verdict=${verdict} type=review sha=abc1234 -->`,
+      createdAt: '2026-05-27T01:00:00.000Z',
+      updatedAt: '2026-05-27T01:00:00.000Z',
+    }, ...(withCard ? [{
+      body: `https://github.com/acme/web-reviewonly/commit/${headSha}\n<!-- crosscheck: fix_applied -->`,
+      createdAt: '2026-05-27T02:00:00.000Z',
+      updatedAt: '2026-05-27T02:00:00.000Z',
+    }] : [])])
+
+    const result = await scanOpenPRStatuses(
+      ConfigSchema.parse({ repos: [{ owner: 'acme', name: 'web-reviewonly' }] }),
+      'token',
+      { now: new Date('2026-05-29T00:00:00.000Z'), staleAfterMs: 86_400_000 },
+    )
+
+    expect(result.prs[0]).toMatchObject({ nextAction: 'review', verdict })
+    expect(result.summary.actionable).toBe(1)
+  })
 })

@@ -169,6 +169,9 @@ describe('buildKickassRunArgs', () => {
     })])
     expect(plan[0].action).toBe('review')
     expect(plan[0].explanation).toBe('no_usable_review_comment')
+    const roundArgs = buildKickassRunArgs(plan[0], 'crazy')
+    expect(roundArgs).not.toContain('--crazy')
+    expect(roundArgs).toContain('--no-timeout')
     expect(buildKickassRunArgs(plan[0])).toEqual([
       'run',
       'https://github.com/acme/web/pull/7',
@@ -362,6 +365,28 @@ describe('runKickassWithDeps', () => {
     expect(results).toEqual([{ pr: selected, status: 'skipped', reason: 'stale_signature' }])
   })
 
+  it.each(['recheck', undefined])('uses a current-head BLOCK for fix with type %s', type => {
+    const [item] = buildPreflightPlan([pr({
+      reviewState: 'NEEDS_FIX', nextAction: 'fix',
+      latestAnnotation: { origin: 'claude', reviewer: 'codex', verdict: 'BLOCK', type, sha: 'abc1234' },
+    })])
+    expect(item.action).toBe('fix')
+    expect(buildKickassRunArgs(item)).not.toContain('--steps')
+  })
+
+  it.each([
+    ['recheck', 'def4567'],
+    [undefined, undefined],
+    ['fix', 'abc1234'],
+  ])('keeps the review fallback for a non-review or mismatched SHA (%s, %s)', (type, sha) => {
+    const [item] = buildPreflightPlan([pr({
+      reviewState: 'NEEDS_FIX', nextAction: 'fix',
+      latestAnnotation: { origin: 'claude', reviewer: 'codex', verdict: 'BLOCK', type, sha },
+    })])
+    expect(item.action).toBe('review')
+    expect(buildKickassRunArgs(item)).toContain('--steps')
+  })
+
   it('downgrades NEEDS_WORK fix to CR when no current-head review comment is usable', () => {
     const selected = pr({
       reviewState: 'NEEDS_FIX',
@@ -380,6 +405,18 @@ describe('runKickassWithDeps', () => {
     expect(plan[0].action).toBe('review')
     expect(plan[0].transition).toBe('PR -> CR')
     expect(plan[0].explanation).toBe('no_usable_review_comment')
+  })
+
+  it('reviews the new fork HEAD when the only blocking verdict belongs to an old commit', () => {
+    const [item] = buildPreflightPlan([pr({
+      nextAction: 'fix', reviewState: 'NEEDS_FIX', headRepo: 'fork/web',
+      latestAnnotation: { origin: 'claude', reviewer: 'codex', verdict: 'BLOCK', type: 'review', sha: 'def4567' },
+    })])
+
+    expect(item.action).toBe('review')
+    expect(buildKickassRunArgs(item)).toEqual([
+      'run', item.pr.url, '--steps', 'review', '--expected-head-sha', item.pr.headSha, '--trigger', 'kickass',
+    ])
   })
 
   it('skips fork fix while allowing fork review', async () => {

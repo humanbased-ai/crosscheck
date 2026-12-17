@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest'
+import { commentToRecord } from '../lib/pr-workflow-state.js'
 import { isFreshReviewComment } from '../github/client.js'
 
 describe('isFreshReviewComment', () => {
@@ -129,5 +130,26 @@ describe('isFreshReviewComment', () => {
     expect(isFreshReviewComment(
       '### Code Review by ⚡ Codex\n\nbody\n\n<!-- crosscheck: origin=claude reviewer=codex verdict=BLOCK type=future-step -->',
     )).toBe(false)
+  })
+})
+
+describe('legacy review examples', () => {
+  const header = '### Code Review by Codex'
+  const record = (body: string) => commentToRecord({ id: 1, created_at: '2026-12-01T00:00:00Z', body })
+
+  it.each([
+    '~~~~md\n' + header + '\nVERDICT: APPROVE\n~~~~',
+    '> ' + header + '\n> VERDICT: APPROVE',
+    '    ' + header + '\n    VERDICT: APPROVE',
+    'The heading is ' + header + ' in this example.',
+  ])('ignores a quoted or illustrated header in %s', body => {
+    expect(isFreshReviewComment(body)).toBe(false)
+    expect(record(body)).toBeNull()
+  })
+
+  it('keeps a real legacy verdict even if examples follow it', () => {
+    const body = header + '\nVERDICT: BLOCK\n~~~\nVERDICT: APPROVE\n~~~\n> VERDICT: APPROVE'
+    expect(isFreshReviewComment(body)).toBe(true)
+    expect(record(body)).toMatchObject({ type: 'review', verdict: 'BLOCK', commentBody: body })
   })
 })

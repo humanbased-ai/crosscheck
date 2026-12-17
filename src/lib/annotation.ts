@@ -38,6 +38,13 @@ const DEFAULT_SERVICE = 'crosscheck'
 
 const STEP_TYPES = new Set<CrosscheckStepType>(['review', 'recheck', 'fix', 'conflict-resolve'])
 
+// Review annotations carry either a short or a full SHA. All workflow, scan
+// and backtrace decisions use this comparison. A missing SHA proves nothing.
+export function shaCovers(recordSha: string | undefined, currentSha: string): boolean {
+  if (!recordSha || !currentSha) return false
+  return recordSha.startsWith(currentSha) || currentSha.startsWith(recordSha)
+}
+
 export function buildAnnotation(input: CrosscheckAnnotationInput): string {
   const sha = input.sha ? ` sha=${fieldValue(input.sha)}` : ''
   const nextStep = input.next_step ? ` next_step=${fieldValue(input.next_step)}` : ''
@@ -83,6 +90,31 @@ export function parseAnnotationFields(body: string): ReadonlyMap<string, string>
   return parseAnnotationFieldsFenced(body)
 }
 
+// Modern markers and legacy review text must agree about code examples.
+function* reviewLines(body: string): Generator<string> {
+  let fence: string | undefined
+  for (const line of body.split('\n')) {
+    // A closing fence uses the opening character at least as many times,
+    // with no info string. Shorter fences can appear inside examples.
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.trimEnd())
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2]) fence = undefined
+      continue
+    }
+    if (marker) {
+      if (marker[1][0] !== '`' || !marker[2].includes('`')) fence = marker[1]
+      continue
+    }
+    if (!/^(?: {4}| {0,3}[\t>])/.test(line)) yield line
+  }
+}
+
+export function legacyReviewText(body: string): string | null {
+  if (!body.includes('### Code Review by') || body.trimStart().startsWith('> Recheck of')) return null
+  const text = [...reviewLines(body)].join('\n')
+  return /^ {0,3}### Code Review by\b/m.test(text) ? text : null
+}
+
 // Like parseAnnotationFields but skips annotations inside fenced code blocks
 // (``` or ~~~). Prevents annotations in examples from being misread as the
 // authoritative crosscheck marker for a comment.
@@ -91,16 +123,9 @@ export function parseAnnotationFields(body: string): ReadonlyMap<string, string>
 // are stored in the returned map under the key '__marker__' so callers can
 // detect them without special-casing the loop.
 export function parseAnnotationFieldsFenced(body: string): ReadonlyMap<string, string> | null {
-  let inFence = false
   let lastMatch: string | null = null
-  for (const line of body.split('\n')) {
-    const trimmed = line.trim()
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence
-      continue
-    }
-    if (inFence) continue
-    const match = trimmed.match(/^<!--\s*crosscheck:\s*([^>]*)-->/)
+  for (const line of reviewLines(body)) {
+    const match = line.match(/^ {0,3}<!--\s*crosscheck:\s*([^>]*)-->/)
     if (match) lastMatch = match[1]
   }
   if (!lastMatch) return null

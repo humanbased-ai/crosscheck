@@ -1,6 +1,6 @@
 import { Octokit } from 'octokit'
 import { createHmac, createSign, timingSafeEqual } from 'crypto'
-import { buildAnnotation, parseAnnotation, parseAnnotationFields, type CrosscheckStepType } from '../lib/annotation.js'
+import { buildAnnotation, legacyReviewText, parseAnnotation, parseAnnotationFields, shaCovers, type CrosscheckStepType } from '../lib/annotation.js'
 import { modelDisplayName } from '../lib/review-models.js'
 import { buildAttributionFooter, renderAuthorLine } from '../lib/comment-bodies.js'
 import type { SkillMetadata } from '../skills/broker.js'
@@ -1230,30 +1230,35 @@ export async function listTimelineEvents(
   return results
 }
 
-// Returns true if any comment on the PR contains '[crosscheck]' — meaning it
-// has already been reviewed by this tool.
+// Backtrace checks review records for this HEAD. A legacy thread without any
+// commit metadata retains the old one-review-per-PR behaviour.
 export async function prHasCrossCheckComment(
   owner: string,
   repo: string,
   prNumber: number,
   token: string,
+  headSha?: string,
 ): Promise<boolean> {
-  let page = 1
-  while (true) {
-    const res = await fetch(
-      `https://api.github.com/repos/${owner}/${repo}/issues/${prNumber}/comments?per_page=100&page=${page}`,
-      { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' } },
-    )
-    if (!res.ok) return false
-    const data = await res.json() as Array<{ body: string }>
-    if (data.length === 0) break
-    for (const comment of data) {
-      if (comment.body.includes('[crosscheck]')) return true
+  const comments = await listPRComments(owner, repo, prNumber, token)
+  let legacyReview = false
+  let hasScopedReview = false
+  for (const { body } of comments) {
+    const fields = parseAnnotationFields(body)
+    if (!fields) {
+      if (body.trimStart().startsWith('### Code Review by ') && isFreshReviewComment(body)) legacyReview = true
+      continue
     }
-    if (data.length < 100) break
-    page++
+    const type = fields.get('type') ?? 'review'
+    if (!fields.get('origin') || !fields.get('reviewer') || (type !== 'review' && type !== 'recheck')) continue
+    const sha = fields.get('sha')
+    if (!sha) {
+      legacyReview = true
+      continue
+    }
+    hasScopedReview = true
+    if (headSha === undefined || shaCovers(sha, headSha)) return true
   }
-  return false
+  return legacyReview && !hasScopedReview
 }
 
 // True iff `body` is a fresh review comment that a recheck should link back to.
@@ -1282,7 +1287,7 @@ export function isFreshReviewComment(body: string): boolean {
     return false
   }
   // No annotation (or pre-type fallthrough): use header + recheck-prefix heuristic.
-  return body.includes('### Code Review by') && !body.startsWith('> Recheck of')
+  return legacyReviewText(body) !== null
 }
 
 // Returns the GitHub comment ID of the most recent crosscheck REVIEW comment.
@@ -1404,7 +1409,7 @@ export async function fetchPRCommitPage(
     `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/commits?per_page=100&page=${page}`,
     { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' } },
   )
-  if (!res.ok) return []
+  if (!res.ok) await throwGithubRequestError(res, `list PR commits page ${page} for ${owner}/${repo}#${prNumber}`)
   return await res.json() as RawPRCommit[]
 }
 

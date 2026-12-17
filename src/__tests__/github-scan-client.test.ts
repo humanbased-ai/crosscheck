@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { getLastCrossCheckReviewComment, listCheckRuns, listCommitStatuses, listIssueComments, listOpenPRs, listOrgRepos, listTimelineEvents, listUserRepos } from '../github/client.js'
+import { buildReviewCommentBody, getLastCrossCheckReviewComment, listCheckRuns, listCommitStatuses, listIssueComments, listOpenPRs, listOrgRepos, listTimelineEvents, listUserRepos, prHasCrossCheckComment } from '../github/client.js'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -13,6 +13,51 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe('scan GitHub client helpers', () => {
+  it.each(['review', 'recheck'] as const)('recognises a published %s on this HEAD regardless of branding', async stepType => {
+    const body = buildReviewCommentBody({
+      body: 'A finding', reviewer: 'codex', verdict: 'BLOCK', stepType, sha: 'abc1234',
+      brand: stepType === 'recheck' ? { reviewer_attribution: 'Reviewed by the team' } : {},
+    })
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse([{ body }]))
+    await expect(prHasCrossCheckComment('acme', 'web', 7, 'token', 'abc1234567')).resolves.toBe(true)
+  })
+
+  it('looks past an old verdict and ordinary mentions to find a current review on page two', async () => {
+    const old = buildReviewCommentBody({ body: 'ok', reviewer: 'codex', verdict: 'APPROVE', sha: 'def4567' })
+    const current = buildReviewCommentBody({ body: 'ok', reviewer: 'codex', verdict: 'APPROVE', sha: 'abc1234' })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(jsonResponse([{ body: old }, ...Array(99).fill({ body: 'I use [crosscheck]' })]))
+      .mockResolvedValueOnce(jsonResponse([{ body: current }]))
+    await expect(prHasCrossCheckComment('acme', 'web', 7, 'token', 'abc1234')).resolves.toBe(true)
+    expect(fetchSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('ignores prose, examples, non-review markers and reviews on older commits', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse([
+      { body: 'I use [crosscheck]' },
+      { body: '<!-- crosscheck: origin=claude reviewer=codex type=notice sha=abc1234 -->' },
+      { body: '<!-- crosscheck: review_failed -->' },
+      { body: '### Code Review by ⚡ Codex\n\nFrom before SHA annotations' },
+      { body: '<!-- crosscheck: origin=claude reviewer=codex type=fix sha=abc1234 -->' },
+      { body: '<!-- crosscheck: origin=claude reviewer=codex type=review sha=def4567 -->' },
+      { body: '~~~\n<!-- crosscheck: origin=claude reviewer=codex type=review sha=abc1234 -->\n~~~' },
+    ]))
+    await expect(prHasCrossCheckComment('acme', 'web', 7, 'token', 'abc1234')).resolves.toBe(false)
+  })
+
+  it.each([
+    '### Code Review by ⚡ Codex\n\nOriginal review',
+    '<!-- crosscheck: origin=claude reviewer=codex type=review verdict=BLOCK -->',
+  ])('preserves historical reviews that predate the SHA field (%s)', async body => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse([{ body }]))
+    await expect(prHasCrossCheckComment('acme', 'web', 7, 'token', 'abc1234')).resolves.toBe(true)
+  })
+
+  it('defers an unreadable backtrace thread instead of treating it as empty', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(jsonResponse({ message: 'rate limited' }, 429))
+    await expect(prHasCrossCheckComment('acme', 'web', 7, 'token', 'abc1234')).rejects.toThrow('429')
+  })
+
   it('paginates check runs for a commit ref', async () => {
     const firstPage = Array.from({ length: 100 }, (_, index) => ({
       name: `check-${index}`,
