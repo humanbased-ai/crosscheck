@@ -315,7 +315,8 @@ authCommand
   .option('--repo <owner/name>', 'verify against a repo and resolve its installation')
   .option('--check', 'verify the identity without writing config')
   .option('--clear', 'remove the GitHub App review identity')
-  .action((opts: { config?: string; appId?: string; key?: string; installationId?: string; repo?: string; check?: boolean; clear?: boolean }) => void runAuthApp(opts))
+  // Commander may consume --config on the parent even when it follows "app".
+  .action((_opts: unknown, command: Command) => void runAuthApp(command.optsWithGlobals()))
 
 program
   .command('skill')

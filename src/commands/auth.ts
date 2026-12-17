@@ -115,6 +115,10 @@ export async function runAuthStatus(configPath?: string): Promise<void> {
 // ── ck auth app ──────────────────────────────────────────────────────────────
 
 export async function runAuthApp(opts: AuthAppOptions): Promise<void> {
+  if (opts.check && opts.clear) {
+    console.error(chalk.red('✗ --check cannot be combined with --clear'))
+    process.exit(1)
+  }
   const configPath = defaultConfigPath(opts.config)
 
   if (opts.clear) {
