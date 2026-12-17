@@ -358,8 +358,10 @@ export interface WorkflowResult {
    *  (e.g. a lockfile-only change). Carries the matched class id. */
   strategySkipped?: string
   // Sum of applied_count across all fix steps; 0 means fix ran but made no
-  // changes; undefined means no fix step executed in this run.
+  // changes. Suggestions leave this unset as they do not update the PR.
   fixAppliedCount?: number
+  // Stop automatic rounds until the author applies the suggested patch.
+  fixSuggested?: boolean
   // When fixAppliedCount is undefined, the reason the fix step was skipped
   // (e.g. 'fix_error', 'commit_limit_reached', 'no_vendor', 'fork_pr').
   // Lets callers distinguish transient errors from structural skips.
@@ -1333,6 +1335,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
   // release the SHA as `failure` rather than `success` in that case.
   let fixPushedShaRequiresRecheck: string | null = null
   let lastFixSkipReason: string | undefined
+  let fixSuggested = false
   // A `recheck` step re-evaluates code that changed since the review it follows.
   // Running one in the same session as that review, with no fix in between, just
   // re-reviews the identical SHA and posts a duplicate verdict.
@@ -1398,6 +1401,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
   }
 
   for (const step of steps) {
+    // Even an unconditional custom recheck must never review a local suggestion.
+    if (fixSuggested) break
     currentStepName = step.name
     stepsRun.push(step.name)
     const effectiveType = getEffectiveStepType(step.type, ctx.isRecheckRun === true)
@@ -1956,8 +1961,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
 
       // Every delivery mode (commit card, fix PR, suggested-diff comment) closes
       // with the same footer as a review comment.
-      const fixAttributionFooter = (): string => buildAttributionFooter({
-        action: 'Fixed',
+      const fixAttributionFooter = (action = 'Fixed'): string => buildAttributionFooter({
+        action,
         vendor: activeVendor,
         model: activeVendor === 'codex' ? codexFixModel : activeVendor === 'opencode' ? opencodeFixModel : claudeFixModel,
         effort: fixEffort,
@@ -2008,6 +2013,35 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
 
       const deliveryMode = config.post_review.auto_fix.delivery.mode
       const landing = resolveFixLanding(deliveryMode)
+
+      const postSuggestion = async (diffArgs: string[], explanation?: string): Promise<void> => {
+        const patch = execFileSync('git', ['diff', '--no-ext-diff', '--no-textconv', ...diffArgs], {
+          cwd: tmpDir, encoding: 'utf8',
+        })
+        if (!patch.trim()) throw new Error('Cannot suggest fixes: the fixer produced an empty patch.')
+        const limit = 16_000
+        const body = [
+          '### Suggested fixes (crosscheck auto-fix)',
+          '',
+          ...(explanation ? [explanation, ''] : []),
+          '```diff',
+          patch.slice(0, limit),
+          '```',
+          ...(patch.length > limit ? ['', '_Patch truncated. Only the first 16,000 characters are shown._'] : []),
+          '',
+          fixAttributionFooter('Suggested'),
+        ].join('\n')
+        await (await reviewOctokit()).rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
+        fixSuggested = true
+        log(chalk.dim('  Suggested fixes posted. Waiting for a new commit before rechecking.'))
+        onPhaseChange('fix suggested', { fixCount: 0, phase: 'fixed', fixTokens: fixTokensUsed })
+        fileLog({
+          level: 'info', event: 'fix_suggested', repo: `${owner}/${repoName}`, pr: prNumber,
+          vendor: activeVendor, suggested_count: appliedCount, delivery: 'comment', tokens_used: fixTokensUsed,
+          skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField,
+        })
+        results[step.name] = { tokens_used: fixTokensUsed, vendor: activeVendor }
+      }
 
       if (landing === 'branch') {
         const fixModel = activeVendor === 'codex' ? codexFixModel : activeVendor === 'opencode' ? (opencodeFixModel ?? 'default') : claudeFixModel
@@ -2168,28 +2202,8 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           const deliverFixAsComment = async (outcome: { event: string; reason: string; branch: string; notice: string; explanation: string }) => {
             fileLog({ level: 'warn', event: outcome.event, repo: `${owner}/${repoName}`, pr: prNumber, branch: outcome.branch, reason: outcome.reason })
             log(chalk.yellow(`⚠  ${outcome.notice}`))
-            let patch = ''
-            try { patch = execSync('git diff HEAD~1', { cwd: tmpDir, encoding: 'utf8' }) } catch { /* fall through to the empty check */ }
-            if (patch) {
-              await (await reviewOctokit()).rest.issues.createComment({
-                owner, repo: repoName, issue_number: prNumber,
-                body: [
-                  '### Suggested fixes (crosscheck auto-fix)',
-                  '',
-                  outcome.explanation,
-                  '',
-                  '```diff',
-                  patch.slice(0, 16000),
-                  '```',
-                  '',
-                  fixAttributionFooter(),
-                ].join('\n'),
-              })
-            }
+            await postSuggestion(['HEAD~1', 'HEAD'], outcome.explanation)
             restorePRHeadInClone()
-            onPhaseChange('fixed ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
-            fileLog({ level: 'info', event: 'fix_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor: activeVendor, applied_count: appliedCount, sha: newSha, delivery: 'comment', tokens_used: fixTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField })
-            results[step.name] = { applied_count: appliedCount, tokens_used: fixTokensUsed, vendor: activeVendor }
           }
 
           // Ask whether the intended base still exists BEFORE pushing anything. The most
@@ -2372,17 +2386,9 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         }
 
       } else {
-        // comment: post the diff as a suggested-fix comment, no code push needed (works for fork PRs too)
-        let patch = ''
-        try { patch = execSync('git diff', { cwd: tmpDir, encoding: 'utf8' }) } catch { /* ignore */ }
-        if (patch) {
-          const octokit = await reviewOctokit()
-          const body = `### Suggested fixes (crosscheck auto-fix)\n\n\`\`\`diff\n${patch.slice(0, 16000)}\n\`\`\`\n\n${fixAttributionFooter()}`
-          await octokit.rest.issues.createComment({ owner, repo: repoName, issue_number: prNumber, body })
-        }
-        onPhaseChange('fixed ✓', { fixCount: appliedCount, phase: 'fixed', fixTokens: fixTokensUsed })
-        fileLog({ level: 'info', event: 'fix_complete', repo: `${owner}/${repoName}`, pr: prNumber, vendor: activeVendor, applied_count: appliedCount, delivery: 'comment', tokens_used: fixTokensUsed, skills_activated: activatedSkills.map(skill => skill.name), duration_ms: Date.now() - fixStepStart, ...triggerField })
-        results[step.name] = { applied_count: appliedCount, tokens_used: fixTokensUsed, vendor: activeVendor }
+        // Stage in the disposable clone so the patch includes added files too.
+        runGitWithoutHooks(tmpDir, ['add', '-A'])
+        await postSuggestion(['--cached', 'HEAD'])
       }
 
     } else if (effectiveType === 'conflict-resolve') {
@@ -2616,6 +2622,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
   return {
     verdict: verdict ?? null,
     fixAppliedCount,
+    ...(fixSuggested ? { fixSuggested: true } : {}),
     stepOutcomes: summariseStepOutcomes(stepsRun, results),
     ...(fixAppliedCount === undefined && lastFixSkipReason !== undefined && { fixSkipReason: lastFixSkipReason }),
     ...(latestReviewResult?.commentBody && {

@@ -332,7 +332,7 @@ export async function runCodexFixStep(
   }
 
   // Count all files codex touched: modified/deleted (git diff) + newly created (git ls-files --others)
-  const changedOutput = execSync('git diff --name-only', { cwd: tmpDir, encoding: 'utf8' }).trim()
+  const changedOutput = execSync('git diff --name-only HEAD', { cwd: tmpDir, encoding: 'utf8' }).trim()
   const untrackedOutput = execSync('git ls-files --others --exclude-standard', { cwd: tmpDir, encoding: 'utf8' }).trim()
   const changedFiles = [
     ...(changedOutput ? changedOutput.split('\n').filter(Boolean) : []),
@@ -409,7 +409,7 @@ export async function runOpenCodeFixStep(
   }
 
   // Count all files opencode touched: modified/deleted + newly created.
-  const changedOutput = execSync('git diff --name-only', { cwd: tmpDir, encoding: 'utf8' }).trim()
+  const changedOutput = execSync('git diff --name-only HEAD', { cwd: tmpDir, encoding: 'utf8' }).trim()
   const untrackedOutput = execSync('git ls-files --others --exclude-standard', { cwd: tmpDir, encoding: 'utf8' }).trim()
   const changedFiles = [
     ...(changedOutput ? changedOutput.split('\n').filter(Boolean) : []),

@@ -792,7 +792,10 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
         // Without the fixAppliedCount clause, --half-crazy stops after a
         // NEEDS_WORK review (which is its stop condition) even when the workflow's
         // fix step already pushed a commit — leaving the new head unrechecked.
-        while (!meetsCrazyStopCondition(verdict, mode) || (fixAppliedCount !== undefined && fixAppliedCount > 0)) {
+        while (
+          !workflowResult.fixSuggested &&
+          (!meetsCrazyStopCondition(verdict, mode) || (fixAppliedCount !== undefined && fixAppliedCount > 0))
+        ) {
           // No-progress guard: fix ran but applied nothing.
           // First occurrence: escalate fix instructions and retry.
           // Second consecutive occurrence: give up — reviewer issues are beyond fix capability.
@@ -921,6 +924,7 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
           let hasRechecked = ranRecheck
 
           while (
+            !workflowResult.fixSuggested &&
             verdict && verdict !== 'APPROVE' &&
             fixAppliedCount !== undefined && fixAppliedCount > 0 &&
             (loopRound < maxRounds || !hasRechecked)
