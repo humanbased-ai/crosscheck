@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, existsSync } from 'fs'
-import { join } from 'path'
+import { basename, join } from 'path'
 import { homedir } from 'os'
 import chalk from 'chalk'
 import { saveToIssueQueue } from '../lib/issue-queue.js'
@@ -84,6 +84,7 @@ interface LogEntry {
   pr?: number
   repo?: string
   reviewer?: string
+  step_type?: string
   verdict?: string
   [key: string]: unknown
 }
@@ -93,7 +94,20 @@ function parseLogFile(path: string): LogEntry[] {
   const lines = readFileSync(path, 'utf8').split('\n')
   for (const line of lines) {
     if (!line.trim()) continue
-    try { entries.push(JSON.parse(line) as LogEntry) } catch { /* skip malformed */ }
+    try {
+      const entry = JSON.parse(line) as LogEntry | null
+      if (!entry || typeof entry !== 'object' || typeof entry.event !== 'string' || !entry.event) continue
+      if (['ts', 'level', 'repo', 'reviewer', 'step_type', 'step_name', 'message'].some(
+        field => entry[field] !== undefined && typeof entry[field] !== 'string',
+      )) continue
+      if (entry.pr !== undefined && (!Number.isSafeInteger(entry.pr) || entry.pr < 1)) continue
+      if (entry.event === 'review_started' || entry.event === 'review_complete') {
+        if (!entry.repo || !entry.pr) continue
+        if (entry.round !== undefined && !Number.isSafeInteger(entry.round)) continue
+        if (entry.verdict != null && typeof entry.verdict !== 'string') continue
+      }
+      entries.push(entry)
+    } catch { /* skip malformed */ }
   }
   return entries
 }
@@ -202,9 +216,9 @@ export function buildDiagnoseReport(since?: string, logDir?: string): DiagnoseRe
   const files = collectLogFiles(since, logDir)
   const allEntries: LogEntry[] = files.flatMap(parseLogFile)
 
-  // Track review lifecycle: review_started → review_complete
-  const started = new Map<string, LogEntry>()     // key: `${repo}#${pr}`
-  const completed = new Set<string>()
+  // A PR runs one step at a time. A new start supersedes any unfinished
+  // attempt, and a completion can consume only one start in this window.
+  const active = new Map<string, LogEntry>()
 
   const errorPatterns = new Map<string, ErrorEntry>()
   const verdicts = { APPROVE: 0, NEEDS_WORK: 0, BLOCK: 0 }
@@ -213,40 +227,51 @@ export function buildDiagnoseReport(since?: string, logDir?: string): DiagnoseRe
   const languagesSeen = new Set<string>()   // from review_started log events
   const reviewerStats = new Map<string, { attempts: number; successes: number; byStepType: Map<string, { attempts: number; successes: number }> }>()
 
+  function recordAttempt(start: LogEntry, successful: boolean) {
+    const reviewer = start.reviewer ?? 'unknown'
+    if (!reviewerStats.has(reviewer)) reviewerStats.set(reviewer, { attempts: 0, successes: 0, byStepType: new Map() })
+    const stats = reviewerStats.get(reviewer)!
+    const stepType = start.step_type ?? 'other'
+    if (!stats.byStepType.has(stepType)) stats.byStepType.set(stepType, { attempts: 0, successes: 0 })
+    const step = stats.byStepType.get(stepType)!
+    stats.attempts++
+    step.attempts++
+    if (successful) {
+      stats.successes++
+      step.successes++
+    }
+  }
+
   for (const e of allEntries) {
     if (e.repo) reposSeen.add(e.repo)
+    const key = `${e.repo}#${e.pr}`
+    const start = active.get(key)
 
     if (e.event === 'review_started') {
-      const key = `${e.repo}#${e.pr}`
-      started.set(key, e)
-      const r = e.reviewer ?? 'unknown'
-      if (!reviewerStats.has(r)) reviewerStats.set(r, { attempts: 0, successes: 0, byStepType: new Map() })
-      const stats = reviewerStats.get(r)!
-      stats.attempts++
-      const stepType = (e['step_type'] as string | undefined) ?? 'other'
-      if (!stats.byStepType.has(stepType)) stats.byStepType.set(stepType, { attempts: 0, successes: 0 })
-      stats.byStepType.get(stepType)!.attempts++
+      if (start) recordAttempt(start, false)
+      active.set(key, e)
       // Collect languages detected at review time
       if (Array.isArray(e['languages'])) {
-        for (const lang of e['languages'] as string[]) languagesSeen.add(lang)
+        for (const lang of e['languages']) if (typeof lang === 'string') languagesSeen.add(lang)
       }
     }
 
+    // The runner switches vendors inside a single attempt without a new start.
+    if (e.event === 'vendor_fallback' && start?.reviewer && start.reviewer === e.failed_vendor &&
+      start.step_type === e.step_type && typeof e.fallback_vendor === 'string') {
+      active.set(key, { ...start, reviewer: e.fallback_vendor })
+    }
+
     if (e.event === 'review_complete') {
-      const key = `${e.repo}#${e.pr}`
-      completed.add(key)
-      const r = e.reviewer ?? 'unknown'
-      const stats = reviewerStats.get(r)
-      if (stats) {
-        stats.successes++
-        const stepType = (started.get(key)?.['step_type'] as string | undefined) ?? 'other'
-        const stEntry = stats.byStepType.get(stepType)
-        if (stEntry) stEntry.successes++
-      }
-      if (e.verdict) {
-        const v = e.verdict as keyof typeof verdicts
-        if (v in verdicts) verdicts[v]++
-      }
+      if (!start) continue
+      // Older and standalone reviews omit step identity and round.
+      if (['reviewer', 'step_type', 'step_name', 'round'].some(
+        field => start[field] != null && e[field] != null && start[field] !== e[field],
+      )) continue
+      active.delete(key)
+      recordAttempt(start, true)
+      const verdict = e.verdict === 'NEEDS WORK' ? 'NEEDS_WORK' : e.verdict
+      if (verdict === 'APPROVE' || verdict === 'NEEDS_WORK' || verdict === 'BLOCK') verdicts[verdict]++
     }
 
     if (e.event === 'verdict_parse_failed') {
@@ -259,8 +284,7 @@ export function buildDiagnoseReport(since?: string, logDir?: string): DiagnoseRe
 
       // Derive reviewer from the active review_started entry for this repo+PR.
       // The message itself never starts with "codex:" or "claude:" — that regex was dead.
-      const key = `${e.repo}#${e.pr}`
-      const reviewer = started.get(key)?.reviewer
+      const reviewer = start?.reviewer
 
       const mapKey = pattern === 'command_not_found' ? `cmd:${command}` : pattern
       if (errorPatterns.has(mapKey)) {
@@ -270,6 +294,7 @@ export function buildDiagnoseReport(since?: string, logDir?: string): DiagnoseRe
       }
     }
   }
+  for (const start of active.values()) recordAttempt(start, false)
 
   const errors = [...errorPatterns.values()].sort((a, b) => b.count - a.count)
   // Merge: languages from log events + languages inferred from command errors
@@ -284,17 +309,16 @@ export function buildDiagnoseReport(since?: string, logDir?: string): DiagnoseRe
     })
   }
 
-  const fromDate = files[0]?.split('/').at(-1)?.replace('.ndjson', '') ?? 'N/A'
-  const toDate = files.at(-1)?.split('/').at(-1)?.replace('.ndjson', '') ?? 'N/A'
+  const logDate = (file: string | undefined) => file ? basename(file, '.ndjson') : 'N/A'
+  const fromDate = logDate(files[0])
+  const toDate = logDate(files.at(-1))
 
-  const totalReviews = started.size
-  const successfulReviews = completed.size
-  // Guard against negative count: review_complete can exceed review_started when
-  // --since truncates the log window and some review_started events fall outside it.
-  const failedReviews = Math.max(0, totalReviews - successfulReviews)
-
+  let totalReviews = 0
+  let successfulReviews = 0
   const reviewer_performance: Record<string, ReviewerPerf> = {}
   for (const [name, stats] of reviewerStats.entries()) {
+    totalReviews += stats.attempts
+    successfulReviews += stats.successes
     const by_step_type: Record<string, { attempts: number; successes: number }> = {}
     for (const [st, stStats] of stats.byStepType.entries()) {
       by_step_type[st] = { attempts: stStats.attempts, successes: stStats.successes }
@@ -307,6 +331,7 @@ export function buildDiagnoseReport(since?: string, logDir?: string): DiagnoseRe
     }
   }
 
+  const failedReviews = totalReviews - successfulReviews
   return {
     period: { from: fromDate, to: toDate, log_files: files.length },
     summary: {
