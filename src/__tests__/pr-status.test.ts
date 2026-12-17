@@ -55,7 +55,7 @@ const BASE_PR: PRStatusPullRequest = {
   updatedAt: '2026-01-01T00:10:00Z',
 }
 
-function comment(body: string, createdAt: string): PRStatusComment {
+function comment(body: string, createdAt: string): PRStatusComment & { createdAt: string } {
   return { id: 1, body, createdAt, updatedAt: createdAt }
 }
 
@@ -213,6 +213,43 @@ describe('derivePRStatus', () => {
 
     expect(status.reviewState).toBe('APPROVED')
     expect(status.nextAction).toBe('merge')
+  })
+
+  it('does not let a dry run or a failed post replace an approval or refresh its age', () => {
+    const status = derivePRStatus(input({
+      comments: [comment('<!-- crosscheck: origin=claude reviewer=codex verdict=APPROVE type=review sha=abc123 -->', '2026-05-27T11:00:00Z')],
+      logEvents: [
+        { ts: '2026-05-29T11:50:00Z', event: 'review_complete', verdict: 'BLOCK' },
+        { ts: '2026-05-29T11:51:00Z', event: 'workflow_complete', last_verdict: 'BLOCK' },
+        { ts: '2026-05-29T11:52:00Z', event: 'review_complete', verdict: 'NEEDS WORK' },
+        { ts: '2026-05-29T11:53:00Z', event: 'error', phase: 'review' },
+      ],
+    }), { nowMs: NOW, staleAfterMs: 86_400_000 })
+
+    expect(status).toMatchObject({ reviewState: 'APPROVED', verdict: 'APPROVE', nextAction: 'merge', freshness: 'stale' })
+  })
+
+  it('does not schedule a fix based only on a local verdict', () => {
+    const status = derivePRStatus(input({
+      logEvents: [{ ts: '2026-05-29T11:50:00Z', event: 'review_complete', verdict: 'BLOCK' }],
+    }), { nowMs: NOW, staleAfterMs: 86_400_000 })
+    expect(status).toMatchObject({ verdict: 'UNREVIEWED', nextAction: 'review' })
+  })
+
+  it.each([
+    ['comment', 'abc123', 'fix'],
+    ['pull_request', 'def456', 'fix'],
+    ['commit', 'def456', 'fix'],
+    ['commit', 'abc123', 'recheck'],
+  ])('only rechecks a fix that reached this HEAD (%s at %s)', (delivery, sha, nextAction) => {
+    const status = derivePRStatus(input({
+      comments: [comment('<!-- crosscheck: origin=claude reviewer=codex verdict=BLOCK type=review sha=1234567 -->', '2026-05-27T11:00:00Z')],
+      logEvents: [
+        { ts: '2026-05-27T12:00:00Z', event: 'fix_complete', delivery, sha, applied_count: 1 },
+        { ts: '2026-05-27T12:01:00Z', event: 'workflow_complete', last_verdict: 'BLOCK' },
+      ],
+    }), { nowMs: NOW, staleAfterMs: 86_400_000 })
+    expect(status.nextAction).toBe(nextAction)
   })
 
   // The SHA still has to cover HEAD — the log entry must not paper over a later push.
@@ -567,6 +604,15 @@ describe('foldPRStatus', () => {
     expect(status.state).toBe('NEEDS_RECHECK')
     expect(status.nextAction).toBe('recheck')
     expect(buildProgressSummary(status)).toBe('PR -> CR(NEEDS_WORK) -> Fix(3, 8.4K)')
+  })
+
+  it('counts suggestion costs without treating a patch comment as a pushed fix', () => {
+    const status = foldPRStatus(BASE_PR, [reviewComment('BLOCK', '2026-01-01T01:00:00Z')], [
+      { ts: '2026-01-01T02:00:00Z', event: 'fix_complete', delivery: 'comment', repo: 'acme/api', pr: 42, applied_count: 1, tokens_used: 20 },
+      { ts: '2026-01-01T03:00:00Z', event: 'fix_suggested', delivery: 'comment', repo: 'acme/api', pr: 42, tokens_used: 50 },
+    ])
+    expect(status.state).toBe('NEEDS_FIX')
+    expect(status.tokenTotals.fix).toBe(70)
   })
 
   it('maps BLOCK verdict to NEEDS_FIX with next action fix', () => {

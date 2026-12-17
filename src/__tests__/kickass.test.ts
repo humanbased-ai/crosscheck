@@ -169,6 +169,9 @@ describe('buildKickassRunArgs', () => {
     })])
     expect(plan[0].action).toBe('review')
     expect(plan[0].explanation).toBe('no_usable_review_comment')
+    const roundArgs = buildKickassRunArgs(plan[0], 'crazy')
+    expect(roundArgs).not.toContain('--crazy')
+    expect(roundArgs).toContain('--no-timeout')
     expect(buildKickassRunArgs(plan[0])).toEqual([
       'run',
       'https://github.com/acme/web/pull/7',
@@ -380,6 +383,18 @@ describe('runKickassWithDeps', () => {
     expect(plan[0].action).toBe('review')
     expect(plan[0].transition).toBe('PR -> CR')
     expect(plan[0].explanation).toBe('no_usable_review_comment')
+  })
+
+  it('reviews the new fork HEAD when the only blocking verdict belongs to an old commit', () => {
+    const [item] = buildPreflightPlan([pr({
+      nextAction: 'fix', reviewState: 'NEEDS_FIX', headRepo: 'fork/web',
+      latestAnnotation: { origin: 'claude', reviewer: 'codex', verdict: 'BLOCK', type: 'review', sha: 'def4567' },
+    })])
+
+    expect(item.action).toBe('review')
+    expect(buildKickassRunArgs(item)).toEqual([
+      'run', item.pr.url, '--steps', 'review', '--expected-head-sha', item.pr.headSha, '--trigger', 'kickass',
+    ])
   })
 
   it('skips fork fix while allowing fork review', async () => {

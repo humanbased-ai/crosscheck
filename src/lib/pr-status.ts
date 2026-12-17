@@ -158,23 +158,7 @@ interface TimedAnnotation {
   timestamp: string
 }
 
-interface TimedVerdict {
-  verdict: CrosscheckVerdict
-  timestamp: string
-  annotation: CrosscheckAnnotation | null
-}
-
 const GITHUB_SCAN_CONCURRENCY = 8
-
-// Only state-changing workflow events should refresh staleness. No-op
-// bookkeeping like step_skipped/comment_posted can happen while a PR still
-// needs operator action, so those entries stay out of the activity signal.
-const WORKFLOW_ACTIVITY_EVENTS = new Set([
-  'review_complete',
-  'fix_complete',
-  'conflict_resolve_complete',
-  'workflow_complete',
-])
 
 export function parseCrosscheckAnnotation(body: string): CrosscheckAnnotation | null {
   const fields = parseAnnotationFieldsFenced(body)
@@ -193,9 +177,12 @@ export function parseCrosscheckAnnotation(body: string): CrosscheckAnnotation | 
 
 export function derivePRStatus(input: PRStatusInput, options: DeriveStatusOptions): ScanPRStatus {
   const annotations = latestTimedAnnotations([...input.comments, ...input.reviewComments])
-  const latestAnnotation = annotations[0] ?? null
-  const latestVerdict = latestTimedVerdict(input, annotations)
-  const latestFix = latestAppliedFixAfter(input.logEvents, latestVerdict?.timestamp)
+  // Local review_complete and workflow_complete events also describe dry runs
+  // and failed posts. Only a published review supplies a verdict or refreshes
+  // the review's age. Keep its SHA attached even when a newer notice follows it.
+  const published = annotations.find(({ annotation: a }) =>
+    a.origin && a.reviewer && a.verdict && (a.type === undefined || a.type === 'review' || a.type === 'recheck'))
+  const latestFix = latestAppliedFixAfter(input.logEvents, input.headSha, published?.timestamp)
   const lastActiveMs = maxTimestampMs([
     input.prUpdatedAt,
     ...input.comments.flatMap(comment => [comment.createdAt, comment.updatedAt]),
@@ -204,22 +191,11 @@ export function derivePRStatus(input: PRStatusInput, options: DeriveStatusOption
     ...input.commitStatuses.map(status => status.updatedAt),
     ...input.checkRuns.map(run => run.updatedAt),
     ...input.timelineEvents.map(event => event.updatedAt),
-    ...input.logEvents.filter(event => WORKFLOW_ACTIVITY_EVENTS.has(event.event)).map(event => event.ts),
+    latestFix?.ts,
   ]) ?? Date.parse(input.prUpdatedAt)
 
   const ageMs = Math.max(0, options.nowMs - lastActiveMs)
-  // Only annotations carry the reviewed SHA. The merged verdict list also contains log
-  // events (`review_complete`, `workflow_complete`), which have no SHA and are written
-  // AFTER the comment is posted — so the newest verdict on an approved PR is normally a
-  // SHA-less log entry. Reading the SHA off that entry would fail every approval check
-  // and have scan/kickass re-dispatch approved PRs forever, so resolve it from the
-  // newest verdict-bearing annotation instead. Requiring that annotation to itself be
-  // the APPROVE keeps a later disagreeing verdict authoritative.
-  const latestVerdictAnnotation = annotations.find(entry => entry.annotation.verdict !== undefined)
-  const approvedSha = latestVerdictAnnotation?.annotation.verdict === 'APPROVE'
-    ? latestVerdictAnnotation.annotation.sha
-    : undefined
-  const reviewState = computeReviewState(latestVerdict, latestFix, input.headSha, approvedSha)
+  const reviewState = computeReviewState(published?.annotation, latestFix, input.headSha)
   // A conflicted PR takes precedence over wherever it sits in the review ladder — even
   // over an approval, which is why this wraps the call rather than living inside
   // computeReviewState: the PR cannot merge, and the base branch moving fires no webhook,
@@ -249,8 +225,8 @@ export function derivePRStatus(input: PRStatusInput, options: DeriveStatusOption
     lastActiveAt: new Date(lastActiveMs).toISOString(),
     staleAfterMs: options.staleAfterMs,
     ageMs,
-    verdict: latestVerdict?.verdict ?? 'UNREVIEWED',
-    latestAnnotation: latestAnnotation?.annotation ?? null,
+    verdict: published?.annotation.verdict ?? 'UNREVIEWED',
+    latestAnnotation: published?.annotation ?? annotations[0]?.annotation ?? null,
     ...(input.merge && { merge: input.merge }),
   }
 }
@@ -262,6 +238,12 @@ export function summarizeStatuses(prs: ScanPRStatus[]): ScanSummary {
     not_stale: prs.filter(pr => pr.freshness === 'not_stale').length,
     actionable: prs.filter(pr => pr.nextAction !== null).length,
   }
+}
+
+// Older reviews without a SHA cannot establish that a push occurred.
+export function hasSupersededReview(status: ScanPRStatus): boolean {
+  const sha = status.latestAnnotation?.sha
+  return !!sha && !shaCovers(sha, status.headSha)
 }
 
 export function applyRepoWorkflowOverrideToStatus(
@@ -279,6 +261,14 @@ export function applyRepoWorkflowOverrideToStatus(
   }
   const repoSteps = readRepoWorkflowStepTypes(status.owner, status.repo)
   if (!repoSteps) return status
+  // A new push after BLOCK or NEEDS_WORK needs evaluation even if the repo
+  // forbids automatic fixes. Resolve that before filtering out write actions.
+  if (status.nextAction === 'fix' && !repoSteps.includes('fix') && hasSupersededReview(status)) {
+    if (repoSteps.includes('recheck') && workflowStepTypes.has('recheck')) {
+      return { ...status, reviewState: 'NEEDS_RECHECK', nextAction: 'recheck' }
+    }
+    if (workflowStepTypes.has('review')) return { ...status, reviewState: 'NEEDS_REVIEW', nextAction: 'review' }
+  }
   // conflict-resolve is orthogonal to the review→fix→recheck ladder, so a per-repo
   // override never lists it. It passes through whenever the override permits code
   // modification — the same rule filterStepsByTypes applies — and a review-only repo
@@ -443,28 +433,15 @@ function latestTimedAnnotations(comments: PRActivityComment[]): TimedAnnotation[
   }).sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
 }
 
-function latestTimedVerdict(input: PRStatusInput, annotations: TimedAnnotation[]): TimedVerdict | null {
-  const annotationVerdicts = annotations.flatMap(({ annotation, timestamp }) => (
-    annotation.verdict
-      ? [{ verdict: annotation.verdict, timestamp, annotation }]
-      : []
-  ))
-
-  const logVerdicts = input.logEvents.flatMap(event => {
-    if (event.event !== 'review_complete' && event.event !== 'workflow_complete') return []
-    const verdict = normalizeVerdict(event.verdict ?? event.last_verdict)
-    return verdict ? [{ verdict, timestamp: event.ts, annotation: null }] : []
-  })
-
-  return [...annotationVerdicts, ...logVerdicts]
-    .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))[0] ?? null
-}
-
-function latestAppliedFixAfter(events: PRWorkflowLogEvent[], after: string | undefined): PRWorkflowLogEvent | null {
+function latestAppliedFixAfter(events: PRWorkflowLogEvent[], headSha: string, after: string | undefined): PRWorkflowLogEvent | null {
   const afterMs = after ? Date.parse(after) : 0
   return events
     .filter(event => Date.parse(event.ts) >= afterMs)
     .filter(event => {
+      // Legacy logs omitted delivery and SHA. Modern suggestions and separate
+      // fix PRs leave this head untouched, as does a commit since pushed away.
+      if (event.delivery !== undefined && event.delivery !== 'commit') return false
+      if (typeof event.sha === 'string' && !shaCovers(event.sha, headSha)) return false
       if (event.event === 'fix_complete') return typeof event.applied_count === 'number' && event.applied_count > 0
       if (event.event === 'conflict_resolve_complete') return typeof event.conflicts_resolved === 'number' && event.conflicts_resolved > 0
       return false
@@ -472,43 +449,18 @@ function latestAppliedFixAfter(events: PRWorkflowLogEvent[], after: string | und
     .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts))[0] ?? null
 }
 
-function verdictToReviewState(verdict: CrosscheckVerdict): ReviewState {
-  if (verdict === 'APPROVE') return 'APPROVED'
-  return 'NEEDS_FIX' // NEEDS_WORK and BLOCK both require a fix; severity is on the verdict field
-}
-
 function computeReviewState(
-  latestVerdict: TimedVerdict | null,
+  published: CrosscheckAnnotation | undefined,
   latestFix: PRWorkflowLogEvent | null,
   headSha: string,
-  approvedSha: string | undefined,
 ): ReviewState {
-  if (!latestVerdict) return 'NEEDS_REVIEW'
-
-  // An APPROVE ends the PR only for the commit it covers — the same rule
-  // identifyNextWorkflowStep applies. Without it the scan reports `nextAction: 'merge'`
-  // for a PR approved at an older SHA, so kickass presents never-reviewed code as
-  // merge-ready instead of dispatching the fresh review it is owed. `approvedSha` comes
-  // from the newest verdict-bearing annotation (see derivePRStatus); a legacy annotation
-  // written before `sha=` existed cannot say which commit it describes and so cannot
-  // claim HEAD, and falls through to a review that re-establishes it (fail open).
-  //
-  // Checked BEFORE the fix branch below, which is deliberate. Fix log events carry no
-  // SHA, so a fix that was force-pushed away — or delivered as its own PR, leaving this
-  // HEAD untouched — would otherwise pin the PR to NEEDS_RECHECK forever and have
-  // kickass dispatch no-op rechecks against an approved commit. Ordering it first makes
-  // that self-correcting: a fix that really did change HEAD moves HEAD off the approved
-  // SHA, so the approval stops covering it and the fix branch takes over as it should.
-  const approvalCoversHead = latestVerdict.verdict === 'APPROVE' && shaCovers(approvedSha, headSha)
-  if (approvalCoversHead) return 'APPROVED'
-
+  if (!published?.verdict) return 'NEEDS_REVIEW'
+  // A current approval is authoritative even when a legacy fix log lacks a SHA.
+  if (published.verdict === 'APPROVE' && shaCovers(published.sha, headSha)) return 'APPROVED'
   if (latestFix) return 'NEEDS_RECHECK'
-
-  // Only APPROVE is SHA-scoped here. A stale NEEDS_WORK/BLOCK still means "this PR has
-  // unresolved findings", and kickass separately demotes a fix to a review when the
-  // annotation covers an older SHA (`hasUsableCurrentHeadReview`).
-  if (latestVerdict.verdict === 'APPROVE') return 'NEEDS_REVIEW'
-  return verdictToReviewState(latestVerdict.verdict)
+  // Unresolved findings remain visible. The workflow and kickass choose the
+  // read-only action for a superseded review before considering a fix.
+  return published.verdict === 'APPROVE' ? 'NEEDS_REVIEW' : 'NEEDS_FIX'
 }
 
 function nextActionForState(state: ReviewState): NextAction {
@@ -829,7 +781,7 @@ function legacyCollectLogFixEvents(logEvents: PRStatusLogEvent[]): LegacyFixEven
   return logEvents.flatMap((event): LegacyFixEvent[] => {
     const at = legacyParseDate(event.ts)
     if (!at) return []
-    if (event.event === 'fix_complete') {
+    if (event.event === 'fix_complete' && (event.delivery === undefined || event.delivery === 'commit')) {
       return [{
         at,
         appliedCount: typeof event.applied_count === 'number' ? event.applied_count : undefined,
@@ -886,7 +838,7 @@ export function computeTokenTotals(logEvents: PRStatusLogEvent[]): TokenTotals {
     const tokens = typeof event.tokens_used === 'number' ? event.tokens_used : 0
     if (!key || tokens <= 0) continue
 
-    const kind = event.event === 'fix_complete'
+    const kind = event.event === 'fix_complete' || event.event === 'fix_suggested'
       ? 'fix'
       : event.event === 'review_complete' && (event.step_type === 'recheck' || event.type === 'recheck')
         ? 'recheck'
