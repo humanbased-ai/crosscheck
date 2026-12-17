@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -142,11 +142,17 @@ describe('repo workflow helpers', () => {
     expect(isRecheckWithoutFix(undefined)).toBe(false)
   })
 
-  it('falls back to the global workflow when the override file is malformed', () => {
-    // An out-of-order/invalid step list must not narrow — fail open to the global workflow.
-    writeFileSync(perRepoWorkflowPath('humanbased-ai', 'xny-monorepo', dir), 'steps: [fix]\n')
-    expect(readRepoWorkflowStepTypes('humanbased-ai', 'xny-monorepo', dir)).toBeUndefined()
-    expect(resolveRepoWorkflowSteps('humanbased-ai', 'xny-monorepo', steps, dir).map(s => s.type))
-      .toEqual(['review', 'fix', 'recheck', 'conflict-resolve'])
+  it.each(['steps: [fix]', 'steps: ['])('restricts a malformed override to review only (%s)', body => {
+    const path = perRepoWorkflowPath('humanbased-ai', 'xny-monorepo', dir)
+    writeFileSync(path, body)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      expect(resolveRepoWorkflowSteps('humanbased-ai', 'xny-monorepo', steps, dir).map(s => s.type))
+        .toEqual(['review'])
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(path))
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/review.only/i))
+    } finally {
+      warn.mockRestore()
+    }
   })
 })
