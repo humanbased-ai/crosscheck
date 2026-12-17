@@ -114,6 +114,17 @@ describe('suggested fixes', () => {
     expect(git('rev-parse', 'HEAD')).toBe(ctx.pr.head.sha)
   })
 
+  it.each(['error', 'noop'])('refuses to review partial edits after a fixer %s', async outcome => {
+    vi.mocked(runCodexFixStep).mockImplementationOnce(async () => {
+      writeFileSync(join(tmpDir, 'partial.ts'), 'partial edit')
+      if (outcome === 'error') throw new Error('fixer stopped')
+      return { appliedCount: 0, effort: 'medium', changedFiles: [] }
+    })
+    await expect(runWorkflow(context('comment'))).rejects.toThrow(/uncommitted changes/i)
+    expect(runCodexReview).not.toHaveBeenCalled()
+    expect(postReviewComment).not.toHaveBeenCalled()
+  })
+
   it('fails without reporting success if the fixer leaves an empty patch', async () => {
     vi.mocked(runCodexFixStep).mockResolvedValueOnce({ appliedCount: 1, effort: 'medium', changedFiles: ['absent.ts'] })
     await expect(runWorkflow(context('comment'))).rejects.toThrow(/empty patch/i)

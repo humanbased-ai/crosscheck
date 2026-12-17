@@ -1771,6 +1771,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       }
 
       if (ctx.dryRun) { skipFix('dry_run'); continue }
+      if (pr.head.repo?.full_name !== pr.base.repo.full_name) { skipFix('fork_pr'); continue }
 
       // Migration gate: honor legacy opt-out fields while users migrate to workflow.yml.
       const legacyDisabled = config.post_review.auto_fix.enabled === false
@@ -1887,6 +1888,14 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       // model here, and the balanced 600s budget would cut it off.
       const tierMs = tierTimeoutMs(quality.tier)
       const skillSession = skillSessionFor(step.name, effectiveType)
+      // An interrupted vendor can leave staged or untracked edits. Never let
+      // another vendor or a later recheck inherit that partial patch.
+      const assertNoPartialFix = (): void => {
+        const status = execFileSync('git', ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=normal'], {
+          cwd: tmpDir, encoding: 'utf8',
+        })
+        if (status.trim()) throw new Error('Fixer left uncommitted changes without a completed fix. Retry in a fresh clone.')
+      }
       const runFix = async (v: Vendor) => {
         if (v === 'codex') {
           return runCodexFixStep(
@@ -1915,6 +1924,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         ;({ appliedCount, changedFiles: fixChangedFiles, tokensUsed: fixTokensUsed, effort: fixEffort } = await runFix(vendor))
       } catch (err) {
         if (err instanceof CompromisedCloneError) throw err
+        assertNoPartialFix()
         logError({ repo: `${owner}/${repoName}`, pr: prNumber, phase: 'fix', attempt: 1, vendor }, err)
         const fallbackVendor = resolveLimitFallbackVendor(vendor, effectiveType, config)
         if (isVendorFailoverError(err)) {
@@ -1929,6 +1939,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
             activeVendor = fallbackVendor
           } catch (fallbackErr) {
             if (fallbackErr instanceof CompromisedCloneError) throw fallbackErr
+            assertNoPartialFix()
             logError({ repo: `${owner}/${repoName}`, pr: prNumber, phase: 'fix', attempt: 1, vendor: fallbackVendor }, fallbackErr)
             activeVendor = fallbackVendor  // retry uses the fallback vendor since primary already failed
             fixErr = fallbackErr
@@ -1950,6 +1961,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
           fixErr = undefined
         } catch (retryErr) {
           if (retryErr instanceof CompromisedCloneError) throw retryErr
+          assertNoPartialFix()
           logError({ repo: `${owner}/${repoName}`, pr: prNumber, phase: 'fix', attempt: 2 }, retryErr)
           fixErr = retryErr
         }
@@ -1996,6 +2008,7 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
       }
 
       if (appliedCount === 0) {
+        assertNoPartialFix()
         onPhaseChange('', { phase: 'fixed', fixCount: 0, fixTokens: fixTokensUsed })
         // Log the zero-change outcome explicitly: without this, a fix that ran but
         // applied nothing leaves no event at all, so the log/`diagnose` can't tell
@@ -2007,9 +2020,6 @@ export async function runWorkflow(ctx: WorkflowContext): Promise<WorkflowResult>
         results[step.name] = { applied_count: 0, ...(fixTokensUsed !== undefined && { tokens_used: fixTokensUsed }), vendor }
         continue
       }
-
-      const isFork = pr.head.repo?.full_name !== pr.base.repo.full_name
-      if (isFork) { skipFix('fork_pr'); continue }
 
       const deliveryMode = config.post_review.auto_fix.delivery.mode
       const landing = resolveFixLanding(deliveryMode)
