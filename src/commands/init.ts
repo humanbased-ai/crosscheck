@@ -1,5 +1,7 @@
 import { execSync } from 'child_process'
-import { existsSync, writeFileSync, readFileSync, mkdirSync } from 'fs'
+import { existsSync, mkdirSync } from 'fs'
+import { readFile, writeFile } from 'fs/promises'
+import { fileURLToPath } from 'url'
 import { join } from 'path'
 import { homedir } from 'os'
 import chalk from 'chalk'
@@ -146,7 +148,23 @@ function printCheck({ label, ok, detail, fix, note }: CheckResult) {
   }
 }
 
-export async function runInit(configPath?: string) {
+export async function writeStarterConfig(
+  dest: string,
+  login: string | null,
+  template = new URL('../../crosscheck.config.example.yml', import.meta.url),
+): Promise<void> {
+  let content = await readFile(fileURLToPath(template), 'utf8')
+  if (login) {
+    // Leave author_routes to onboard: a single author can use both vendors.
+    content = content.replace(
+      / {2}# allowed_authors:\n( {2}#[^\n]*\n)+/,
+      `  allowed_authors:\n    - ${login}  # auto-detected from gh auth\n`,
+    )
+  }
+  await writeFile(dest, content, { flag: 'wx' })
+}
+
+export async function runInit(configPath?: string): Promise<void> {
   console.log(chalk.bold('\ncrosscheck — environment check\n'))
 
   // Checks can learn from an existing config (reviewer identity, protection
@@ -194,26 +212,15 @@ export async function runInit(configPath?: string) {
   mkdirSync(join(homedir(), '.crosscheck'), { recursive: true })
   const fresh = !existsSync(dest)
   if (fresh) {
-    const examplePath = new URL('../../crosscheck.config.example.yml', import.meta.url).pathname
-    if (existsSync(examplePath)) {
-      let content = readFileSync(examplePath, 'utf8')
-      const login = detectGitHubLogin()
-      if (login) {
-        // Uncomment allowed_authors placeholder
-        content = content.replace(
-          / {2}# allowed_authors:\n( {2}#[^\n]*\n)+/,
-          `  allowed_authors:\n    - ${login}  # auto-detected from gh auth\n`,
-        )
-        // author_routes is intentionally left commented out. In cross-vendor mode with
-        // both vendors enabled (the default), routes for an author who uses both
-        // agents are structurally wrong — attribution detection + fallback_reviewer
-        // are the correct path. `crosscheck onboard` writes the route only when the
-        // user picks a single authorVendor.
-      }
-      writeFileSync(dest, content)
-      const hint = login ? `allowed_authors set to ${chalk.cyan(login)}` : 'edit to customize'
-      console.log(chalk.dim(`Config written to ${dest} — ${hint}.\n`))
+    const login = detectGitHubLogin()
+    try {
+      await writeStarterConfig(dest, login)
+    } catch (err) {
+      console.error(chalk.red(`✗ Cannot initialize ${dest}: ${err instanceof Error ? err.message : String(err)}`))
+      process.exit(2)
     }
+    const hint = login ? `allowed_authors set to ${chalk.cyan(login)}` : 'edit to customize'
+    console.log(chalk.dim(`Config written to ${dest} — ${hint}.\n`))
   } else {
     // Config exists — patch allowed_authors if still empty.
     // author_routes is intentionally not auto-patched: `crosscheck onboard` writes it
@@ -234,7 +241,7 @@ export async function runInit(configPath?: string) {
     }
   }
 
-  if (existsSync(dest)) await initializeReviewStrategy(dest, fresh)
+  await initializeReviewStrategy(dest, fresh)
 
   // Smee-client is optional but improves watch mode reliability.
   // Check if it's installed and show a one-line tip if not.

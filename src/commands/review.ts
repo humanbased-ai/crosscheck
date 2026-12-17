@@ -175,52 +175,38 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
     console.log(chalk.yellow(`⚠  PR #${number} is already being worked on by another crosscheck process — skipping`))
     return
   }
-  let lockHeld = true
-  // A holder rather than a bare `let`: releaseLocks closes over it, so it has to be
-  // declared before the heartbeat that fills it in can start.
-  const heartbeat: { stop?: () => void } = {}
-  // Every exit after this point goes through here exactly once: the lock must not
-  // outlive the review, and the commit status must not be resolved twice.
-  const releaseLocks = async (outcome: 'success' | 'failure'): Promise<void> => {
-    if (!lockHeld) return
-    lockHeld = false
-    heartbeat.stop?.()
-    await releaseRemoteLock(octokit, owner, repo, pr.head.sha, outcome)
-    releasePRLock(owner, repo, number, pr.head.sha)
-  }
   try {
     if (await checkRemoteLock(octokit, owner, repo, pr.head.sha)) {
-      lockHeld = false
       releasePRLock(owner, repo, number, pr.head.sha)
       fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'in_progress_remote', sha: pr.head.sha })
       console.log(chalk.yellow(`⚠  PR #${number} is already being reviewed on another machine — skipping`))
       return
     }
     if (!await claimRemoteLock(octokit, owner, repo, pr.head.sha)) {
-      lockHeld = false
       releasePRLock(owner, repo, number, pr.head.sha)
       fileLog({ level: 'info', event: 'pr_skipped', repo: `${owner}/${repo}`, pr: number, reason: 'lost_remote_claim', sha: pr.head.sha })
       console.log(chalk.yellow(`⚠  PR #${number} was claimed by another crosscheck instance — skipping`))
       return
     }
   } catch (err: unknown) {
-    lockHeld = false
     releasePRLock(owner, repo, number, pr.head.sha)
     logError({ repo: `${owner}/${repo}`, pr: number, phase: 'lock' }, err)
     console.error(chalk.red(`✗ ${err instanceof Error ? err.message : String(err)}`))
     process.exit(2)
   }
-  heartbeat.stop = startRemoteLockHeartbeat(octokit, owner, repo, pr.head.sha)
-
-  // Clone the repo into a temp dir
-  const tmpDir = mkdtempSync(join(tmpdir(), 'crosscheck-repo-'))
-  const skillSession = config.skills.enabled.length > 0
-    ? createSkillActivationSession('review', config.skills.enabled, loadSkillCatalog())
-    : undefined
+  const stopHeartbeat = startRemoteLockHeartbeat(octokit, owner, repo, pr.head.sha)
+  // A required crosscheck/review status can turn green only after the review completes.
+  let outcome: 'success' | 'failure' = 'failure'
+  let tmpDir: string | undefined
+  let skillSession: ReturnType<typeof createSkillActivationSession> | undefined
   const spinner2 = ora('Cloning repo for review...').start()
   let reviewSpinner: ReturnType<typeof ora> | undefined
 
   try {
+    tmpDir = mkdtempSync(join(tmpdir(), 'crosscheck-repo-'))
+    if (config.skills.enabled.length > 0) {
+      skillSession = createSkillActivationSession('review', config.skills.enabled, loadSkillCatalog())
+    }
     const { baseRefStatus } = await clonePRForReview({
       owner, repo, prNumber: number, baseRef: pr.base.ref, baseSha: pr.base.sha,
       tmpDir, token, protocol: config.clone_protocol, repositoryCache: config.repository_cache,
@@ -434,22 +420,25 @@ export async function runReview(prUrl: string, configPath?: string, forceReviewe
       }
     }
 
+    outcome = 'success'
   } catch (err: unknown) {
     spinner2.fail()
     reviewSpinner?.fail()
     const message = err instanceof Error ? err.message : String(err)
     logError({ repo: `${owner}/${repo}`, pr: number, phase: 'review' }, err)
-    // Released as `failure`, not `success`: this SHA was not reviewed, and
-    // `crosscheck/review` is a status a repo can require for merge — a green one
-    // here would let an unreviewed HEAD satisfy branch protection.
-    await releaseLocks('failure')
     console.error(chalk.red(`\n✗ ${message}`))
-    process.exit(2)
   } finally {
-    await releaseLocks('success')
-    skillSession?.close()
-    rmSync(tmpDir, { force: true, recursive: true })
+    stopHeartbeat()
+    await releaseRemoteLock(octokit, owner, repo, pr.head.sha, outcome)
+    releasePRLock(owner, repo, number, pr.head.sha)
+    try {
+      skillSession?.close()
+    } finally {
+      if (tmpDir) rmSync(tmpDir, { force: true, recursive: true })
+    }
   }
+  // process.exit() inside catch would skip the cleanup above.
+  if (outcome === 'failure') process.exit(2)
 }
 
 export interface ReviewSpecOpts extends ConcurrencyOpts {

@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
+import { pathToFileURL } from 'url'
 import yaml from 'js-yaml'
+import { writeStarterConfig } from '../commands/init.js'
 import { initializeReviewStrategy, type InitStrategyDependencies } from '../commands/init-review-strategy.js'
 import { ConfigSchema } from '../config/schema.js'
 import type { AgentModelScan } from '../lib/agent-model-scan.js'
@@ -21,6 +23,21 @@ const scans: AgentModelScan[] = [{
 }]
 const deps = (): InitStrategyDependencies => ({ scan: async () => scans, preference: async () => 'cost-min', models: async (_scan, selected) => selected, classify: async () => undefined, report: vi.fn() })
 const read = async () => ConfigSchema.parse(yaml.load(await readFile(path, 'utf8')))
+
+describe('ck init starter config', () => {
+  it('loads a template under an installation path with spaces and non-ASCII characters', async () => {
+    const template = join(directory, '评审 工具.yml')
+    await writeFile(template, 'routing:\n  # allowed_authors:\n  #   - example\n')
+    await writeStarterConfig(path, 'reviewer', pathToFileURL(template))
+    expect((await read()).routing.allowed_authors).toEqual(['reviewer'])
+  })
+
+  it('reports a missing template instead of silently skipping initialization', async () => {
+    const missing = pathToFileURL(join(directory, 'missing.yml'))
+    await expect(writeStarterConfig(path, null, missing)).rejects.toThrow(/missing\.yml/)
+    await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+})
 
 describe('ck init model strategy persistence', () => {
   it('uses the discovered free pool, preserves unrelated config, and avoids unavailable default agents on first init', async () => {
