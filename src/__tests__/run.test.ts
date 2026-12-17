@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
-import { buildFixRecheckSteps, buildRunChildArgs, headShaForStalenessClaim, resolveWorkflowSteps, standingVerdictForReport } from '../commands/run.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { buildFixRecheckSteps, buildRunChildArgs, headShaForStalenessClaim, parseRunStepFilter, resolveWorkflowSteps, runRun, standingVerdictForReport } from '../commands/run.js'
+import * as loader from '../config/loader.js'
+import * as workflow from '../lib/workflow.js'
 import type { PRRef } from '../lib/pr-spec.js'
 import type { WorkflowStep } from '../lib/workflow.js'
 
@@ -26,6 +28,45 @@ const recheckStep: WorkflowStep = {
   max_rounds: 1,
   instructions: 'custom recheck',
 }
+
+describe('run step preflight', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it.each(['reveiw', 'review,fiix', 'review,,fix', '', 'fix'])('rejects unavailable or empty selectors before auth: %s', async steps => {
+    vi.spyOn(workflow, 'loadWorkflow').mockReturnValue([reviewStep])
+    const auth = vi.spyOn(loader, 'getGithubToken').mockImplementation(() => { throw new Error('unexpected auth') })
+    vi.spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit ${code}`) })
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await expect(runRun('https://github.com/acme/web/pull/7', { steps })).rejects.toThrow('exit 1')
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/--steps.*available.*review/i))
+    expect(auth).not.toHaveBeenCalled()
+  })
+
+  it.each(['crazy', 'halfcrazy'] as const)('refuses explicit review-only with %s before auth', async roundMode => {
+    vi.spyOn(workflow, 'loadWorkflow').mockReturnValue([reviewStep, fixStep])
+    const auth = vi.spyOn(loader, 'getGithubToken').mockImplementation(() => { throw new Error('unexpected auth') })
+    vi.spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit ${code}`) })
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await expect(runRun('https://github.com/acme/web/pull/7', { steps: 'review', roundMode })).rejects.toThrow('exit 1')
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/--review-only.*crazy/))
+    expect(auth).not.toHaveBeenCalled()
+  })
+
+  it('accepts named steps and synthesized types, and refuses unsynthesizable rechecks', () => {
+    const steps = [{ ...reviewStep, name: 'inspectAPI' }]
+    const filter = parseRunStepFilter(steps, { steps: ' inspectAPI, RECHECK, conflict-resolve ' })
+    expect(resolveWorkflowSteps(steps, filter, 'codex').map(s => s.type))
+      .toEqual(['review', 'recheck', 'conflict-resolve'])
+    expect(() => parseRunStepFilter([fixStep], { steps: 'recheck' })).toThrow(/recheck/)
+    expect(() => parseRunStepFilter(steps, { steps: 'inspectAPI', roundMode: 'crazy' })).toThrow(/--review-only/)
+  })
+
+  it('does not run a fix named review under --review-only', () => {
+    const steps = [{ ...reviewStep, name: 'inspect' }, { ...fixStep, name: 'review' }]
+    const filter = parseRunStepFilter(steps, { steps: 'review' })
+    expect(resolveWorkflowSteps(steps, filter, 'codex').map(s => s.type)).toEqual(['review'])
+  })
+})
 
 describe('resolveWorkflowSteps', () => {
   it('synthesizes recheck when --steps asks for it but the workflow has only review+fix', () => {

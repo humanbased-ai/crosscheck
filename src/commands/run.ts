@@ -18,7 +18,7 @@ import { hintForError } from '../lib/remediation.js'
 import { runWorkflow, mergeStepOutcomes } from '../lib/runner.js'
 import { isLinearConfigError, resolveLinearAuth } from '../linear/identity.js'
 import { DEFAULT_RECHECK_INSTRUCTIONS, DEFAULT_CONFLICT_RESOLVE_INSTRUCTIONS, loadWorkflow, linearWritePossible, type WorkflowStep } from '../lib/workflow.js'
-import { formatRepoWorkflowSteps, readRepoWorkflowStepTypes, resolveRepoWorkflowSteps } from '../lib/repo-workflow.js'
+import { filterStepsByTypes, formatRepoWorkflowSteps, readRepoWorkflowStepTypes } from '../lib/repo-workflow.js'
 import { parsePRSpec, type PRRef } from '../lib/pr-spec.js'
 import { closedPRSkip } from '../lib/pr-state.js'
 import { resolveCliInvocation } from '../lib/cli-invocation.js'
@@ -123,6 +123,32 @@ function appendAfterLastFix(steps: WorkflowStep[], step: WorkflowStep): Workflow
   return [...steps.slice(0, lastFix + 1), step, ...steps.slice(lastFix + 1)]
 }
 
+// A built-in selector always names a type. A fix called "review" must not be
+// selected by --review-only. Other names are valid selectors in custom workflows.
+const STEP_TYPES = new Set(['review', 'fix', 'recheck', 'conflict-resolve'])
+function stepSelectors(step: WorkflowStep): string[] {
+  return STEP_TYPES.has(step.name.toLowerCase()) ? [step.type] : [step.type, step.name]
+}
+
+export function parseRunStepFilter(allSteps: WorkflowStep[], opts: RunOpts): string[] | undefined {
+  if (opts.steps === undefined) return undefined
+  const available = new Set(allSteps.flatMap(stepSelectors))
+  // These two types can be synthesized even if absent from workflow.yml.
+  if (allSteps.some(step => step.type === 'review')) available.add('recheck')
+  available.add('conflict-resolve')
+  const filter = opts.steps.split(',').map(s => s.trim()).map(s => available.has(s) ? s : s.toLowerCase())
+  const invalid = filter.filter(s => !s || !available.has(s))
+  if (invalid.length) {
+    throw new Error(`Invalid --steps: ${invalid.map(s => s || '(empty)').join(', ')}. Available: ${[...available].join(', ')}`)
+  }
+  const selected = allSteps.filter(step => stepSelectors(step).some(s => filter.includes(s)))
+  if (opts.roundMode && selected.some(s => s.type === 'review') && !selected.some(s => s.type === 'fix')) {
+    const mode = opts.roundMode === 'crazy' ? '--crazy' : '--half-crazy'
+    throw new Error(`--review-only or a review selection without fix cannot be combined with ${mode}`)
+  }
+  return filter
+}
+
 export function resolveWorkflowSteps(
   allSteps: WorkflowStep[],
   stepFilter: string[] | undefined,
@@ -130,7 +156,7 @@ export function resolveWorkflowSteps(
   overrides: StepVendorOverrides = {},
 ): WorkflowStep[] {
   const selected = stepFilter
-    ? allSteps.filter(s => stepFilter.includes(s.type) || stepFilter.includes(s.name))
+    ? allSteps.filter(step => stepSelectors(step).some(s => stepFilter.includes(s)))
     : allSteps
   let steps = applyStepVendorOverrides(selected, assignedReviewer, overrides)
 
@@ -249,6 +275,16 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
     process.exit(1)
   }
 
+  // Validate the entire request before authentication, PR locks or status writes.
+  let baseSteps: WorkflowStep[]
+  let stepFilter: string[] | undefined
+  try {
+    baseSteps = loadWorkflow(process.cwd())
+    stepFilter = parseRunStepFilter(baseSteps, opts)
+  } catch (err: unknown) {
+    console.error(chalk.red(`✗ ${err instanceof Error ? err.message : String(err)}`))
+    process.exit(1)
+  }
   if (opts.roundMode) printRoundModeBanner(opts.roundMode)
 
   // crazy/halfcrazy (or --no-timeout) lift all constraints including the reviewer timeout (0 = no cap).
@@ -376,13 +412,11 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
 
   // Resolve steps — a per-repo override file narrows workflow.yml by default. An
   // explicit --steps flag is a one-shot override and wins over the repo default.
-  const baseSteps = loadWorkflow(process.cwd())
   const repoStepOverride = !opts.steps ? readRepoWorkflowStepTypes(owner, repo) : undefined
-  const allSteps = repoStepOverride ? resolveRepoWorkflowSteps(owner, repo, baseSteps) : baseSteps
+  const allSteps = repoStepOverride ? filterStepsByTypes(baseSteps, repoStepOverride) : baseSteps
   if (repoStepOverride) {
     console.log(chalk.dim(`  repo workflow: ${formatRepoWorkflowSteps(repoStepOverride)}`))
   }
-  let stepFilter = opts.steps?.split(',').map(s => s.trim().toLowerCase())
   let initialReviewComment = opts.initialReviewComment
 
   // An explicit `#issuecomment-<id>` anchor names the review to act on. Resolve it
@@ -502,6 +536,10 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
     ...(normalizedVendor !== null && { vendor: normalizedVendor }),
   }
   const filteredSteps = resolveWorkflowSteps(allSteps, stepFilter, assignedReviewer, stepVendorOverrides)
+  if (!filteredSteps.length) {
+    console.error(chalk.red('✗ No workflow steps available for this selection. Check workflow.yml and the repository override.'))
+    process.exit(1)
+  }
 
   if (opts.dryRun) {
     console.log(chalk.dim('  dry-run: review will run but no comment will be posted; fix step skipped'))
@@ -740,7 +778,7 @@ export async function runRun(prUrl: string, opts: RunOpts = {}) {
       let accumulatedStepOutcomes = workflowResult.stepOutcomes
 
       // Autonomous fix→recheck loop for --crazy / --halfcrazy
-      if (!strategySkipped && opts.roundMode) {
+      if (!strategySkipped && opts.roundMode && allSteps.some(step => step.type === 'fix')) {
         const mode = opts.roundMode
         const fixRecheckSteps = buildFixRecheckSteps(filteredSteps, allSteps, assignedReviewer, stepVendorOverrides)
         let activeFixRecheckSteps = fixRecheckSteps
@@ -1037,7 +1075,7 @@ export function buildRunChildArgs(ref: PRRef, opts: RunOpts): string[] {
   if (opts.reviewer) args.push('--reviewer', opts.reviewer)
   if (opts.fixer) args.push('--fixer', opts.fixer)
   if (opts.vendor) args.push('--vendor', opts.vendor)
-  if (opts.steps) args.push('--steps', opts.steps)
+  if (opts.steps !== undefined) args.push('--steps', opts.steps)
   if (opts.dryRun) args.push('--dry-run')
   // --crazy/--half-crazy already imply --no-timeout; don't also pass a timeout flag.
   if (opts.roundMode === 'crazy') args.push('--crazy')

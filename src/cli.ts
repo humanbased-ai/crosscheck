@@ -195,8 +195,8 @@ addStepRunOptions(
   .action((prUrls: string[], opts: StepRunFlags) => {
     // --review-only is an alias for --steps review; reject a conflicting --steps
     // rather than silently ignoring it (mirrors `crosscheck alter`).
-    if (opts.reviewOnly && opts.steps) {
-      const normalized = opts.steps.split(',').map(s => s.trim().toLowerCase()).filter(Boolean).join(',')
+    if (opts.reviewOnly && opts.steps !== undefined) {
+      const normalized = opts.steps.split(',').map(s => s.trim().toLowerCase()).join(',')
       if (normalized !== 'review') {
         console.error('error: --review-only cannot be combined with --steps unless --steps is review')
         process.exit(1)
